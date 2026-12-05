@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cassert>
+#include <functional>
+#include <utility>
 #include <vector>
 #include <cstdint>
 
@@ -75,6 +77,21 @@ namespace synthLib
 		M_MONOMODEON		= 0x7e,
 		M_POLYMODEON		= 0x7f
 	};
+
+	// Universal tuning messages emitted by some hosts even for instruments that
+	// do not implement MIDI Tuning Standard. Keep this deliberately narrow: the
+	// caller decides whether to reject them, while other universal SysEx (for
+	// example identity traffic) remains untouched.
+	inline bool isUniversalTuningSysex(const SysexBuffer& _sysex)
+	{
+		if (_sysex.size() < 6 || _sysex.front() != M_STARTOFSYSEX || _sysex.back() != M_ENDOFSYSEX)
+			return false;
+
+		const bool midiTuningBulkDump = _sysex[1] == 0x7e && _sysex[3] == 0x08 && _sysex[4] == 0x01;
+		const bool masterFineTuning = _sysex.size() == 8 && _sysex[1] == 0x7f &&
+			_sysex[3] == 0x04 && _sysex[4] == 0x03;
+		return midiTuningBulkDump || masterFineTuning;
+	}
 
 	// control changes
 
@@ -241,24 +258,69 @@ namespace synthLib
 		Count
 	};
 
+	enum class MidiEventType : uint8_t
+	{
+		Midi,
+		TransportDiscontinuity,
+		HostTransport			// where the host's transport is at this sample, see SMidiEvent::transport
+	};
+
+	// The host's tempo and song position, carried by a MidiEventType::HostTransport event. The plugin sends one at the
+	// start of every block, so it arrives at the device at the right sample through the resampler and the DSP bridge
+	struct HostTransport
+	{
+		double ppqPos = 0.0;
+		float bpm = 0.0f;
+		bool isPlaying = false;
+		bool hasPpqPosition = false;
+	};
+
+	enum class TransportDiscontinuity : uint8_t
+	{
+		None,
+		Start,
+		Stop,
+		Seek
+	};
+
 	struct SMidiEvent
 	{
 		uint8_t a, b, c;
 		SysexBuffer sysex;
 		uint32_t offset;
 		MidiEventSource source;
-
+		// A device's reply to a request carries the source of the request: the reply goes back there and to the editor
+		// only, see MidiRoutingMatrix::enabled() and markReplies(). Unknown for anything that is not a reply
+		MidiEventSource replyTo = MidiEventSource::Unknown;
+		MidiEventType type = MidiEventType::Midi;
+		uint32_t transportGeneration = 0;
+		// File-player SysEx may be discarded before transmission on a song change.
+		// External dumps retain the default and must always arrive whole.
+		bool cancelOnTransportChange = false;
+		// Physical / virtual MIDI port the event belongs to (devices with several
+		// MIDI inputs or outputs, e.g. the SC-88 family's IN A/B and USB cables).
+		uint8_t port = 0;
+		// Samples after offset at which the event is to sound. It reaches the device that much early, for a device that
+		// plays what it gets at its time, see ArpSettings::lead. 0 for everything else
+		uint16_t lead = 0;
+		HostTransport transport;	// MidiEventType::HostTransport only
 		SMidiEvent(const MidiEventSource _source = MidiEventSource::Unknown, const uint8_t _a = 0, const uint8_t _b = 0, const uint8_t _c = 0, const uint32_t _offset = 0)
 			: a(_a), b(_b), c(_c), offset(_offset), source(_source)
 		{
 		}
 
-		SMidiEvent(const SMidiEvent& _e) : a(_e.a), b(_e.b), c(_e.c), sysex(_e.sysex), offset(_e.offset), source(_e.source)
+		SMidiEvent(const SMidiEvent& _e)
+			: a(_e.a), b(_e.b), c(_e.c), sysex(_e.sysex), offset(_e.offset), source(_e.source), replyTo(_e.replyTo), type(_e.type)
+			, transportGeneration(_e.transportGeneration), cancelOnTransportChange(_e.cancelOnTransportChange), port(_e.port)
+			, lead(_e.lead), transport(_e.transport)
 		{
 			assert(empty() || source != MidiEventSource::Unknown);
 		}
 
-		SMidiEvent(SMidiEvent&& _e) noexcept : a(_e.a), b(_e.b), c(_e.c), sysex(std::move(_e.sysex)), offset(_e.offset), source(_e.source)
+		SMidiEvent(SMidiEvent&& _e) noexcept
+			: a(_e.a), b(_e.b), c(_e.c), sysex(std::move(_e.sysex)), offset(_e.offset), source(_e.source), replyTo(_e.replyTo), type(_e.type)
+			, transportGeneration(_e.transportGeneration), cancelOnTransportChange(_e.cancelOnTransportChange), port(_e.port)
+			, lead(_e.lead), transport(_e.transport)
 		{
 			assert(empty() || source != MidiEventSource::Unknown);
 		}
@@ -273,6 +335,13 @@ namespace synthLib
 			sysex = _e.sysex;
 			offset = _e.offset;
 			source = _e.source;
+			replyTo = _e.replyTo;
+			type = _e.type;
+			transportGeneration = _e.transportGeneration;
+			cancelOnTransportChange = _e.cancelOnTransportChange;
+			port = _e.port;
+			lead = _e.lead;
+			transport = _e.transport;
 			assert(empty() || source != MidiEventSource::Unknown);
 			return *this;
 		}
@@ -285,13 +354,75 @@ namespace synthLib
 			sysex = std::move(_e.sysex);
 			offset = _e.offset;
 			source = _e.source;
+			replyTo = _e.replyTo;
+			type = _e.type;
+			transportGeneration = _e.transportGeneration;
+			cancelOnTransportChange = _e.cancelOnTransportChange;
+			port = _e.port;
+			lead = _e.lead;
+			transport = _e.transport;
 			assert(empty() || source != MidiEventSource::Unknown);
 			return *this;
 		}
 
 		bool empty() const
 		{
-			return a == 0 && sysex.empty();
+			return type == MidiEventType::Midi && a == 0 && sysex.empty();
 		}
 	};
+
+	// Host/internal short messages follow transport generations; their SysEx opts in explicitly.
+	// Stamping and cancellation must use the same classification. Physical/device events survive.
+	inline bool isTransportBound(const SMidiEvent& _event)
+	{
+		return (_event.sysex.empty() || _event.cancelOnTransportChange) &&
+			(_event.source == MidiEventSource::Host || _event.source == MidiEventSource::Internal);
+	}
+
+	// Copies a message of one to three bytes - anything but SysEx - into a, b and c. The data bytes
+	// a message does not have are zeroed, not read: a MIDI API's buffer may hold anything past the
+	// end of the message, and a program change must not pick up a third byte from it.
+	inline void setShortMessage(SMidiEvent& _event, const uint8_t* _data, const size_t _size)
+	{
+		assert(_size >= 1 && _size <= 3);
+		_event.a = _data[0];
+		_event.b = _size > 1 ? _data[1] : 0;
+		_event.c = _size > 2 ? _data[2] : 0;
+	}
+
+	// Marks the events from _first on as a device's reply to a request from _requester, see SMidiEvent::replyTo
+	inline void markReplies(std::vector<SMidiEvent>& _events, const size_t _first, const MidiEventSource _requester)
+	{
+		for (auto i = _first; i < _events.size(); ++i)
+			_events[i].replyTo = _requester;
+	}
+
+	// What a message is to a request: not its answer, a part of the answer with more to come, or all or the rest of it
+	enum class ReplyMatch : uint8_t
+	{
+		None,
+		Partial,
+		Complete
+	};
+
+	using ReplyMatcher = std::function<ReplyMatch(const SMidiEvent&)>;
+
+	// Answered by a SysEx that has these values at these positions: a dump known by its header
+	inline ReplyMatcher expectBytes(std::vector<std::pair<uint32_t, uint8_t>> _bytes)
+	{
+		return [bytes = std::move(_bytes)](const SMidiEvent& _ev)
+		{
+			const auto& s = _ev.sysex;
+
+			if (s.empty())
+				return ReplyMatch::None;
+
+			for (const auto& [index, value] : bytes)
+			{
+				if (index >= s.size() || s[index] != value)
+					return ReplyMatch::None;
+			}
+			return ReplyMatch::Complete;
+		};
+	}
 }

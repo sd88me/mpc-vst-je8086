@@ -3,8 +3,9 @@
 # real time. Must print OK. JE_ROMS: a folder with your JP-8000 ROM (default ~/roms/JP800015). JE_NAME: the build's name (beta tests).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-SDK="${MPC_SDK:-$HOME/mpc-plugin-builder-sdk}"
-MV="${MPC_VST:-$HOME/mpc-vst-plugins}"
+source tools/sdk-path.sh
+source tools/engine-libs.sh
+MV="${MPC_VST:-$PWD/build/deps/mpc-vst-plugins}"
 ROMS="$(cd "${JE_ROMS:-$HOME/roms/JP800015}" && pwd)"
 python3 tools/gen_sdk_params.py >/dev/null
 # A project chunk saved by the released 0.1.1 build, made from that build's own code and your ROM (not committed: it holds a ROM sound).
@@ -12,14 +13,13 @@ python3 tools/gen_sdk_params.py >/dev/null
 # the engine (unsanitised, Release) for x86, in its own build dir: vst/build/engine/ holds the aarch64 archive
 cmake -S . -B build/x86 -G Ninja -DCMAKE_BUILD_TYPE=Release -DMPC_VST="$MV" >/dev/null
 cmake --build build/x86 --target je8086_dsp -j"$(nproc)" > build/engine-x86.log 2>&1 || { grep -E "error" build/engine-x86.log | head -20; exit 1; }
-B=build/x86; libs=""
-for l in libje8086_dsp.a jeLib/libjeLib.a rLib/librLib.a esp/libesp.a hardwareLib/libhardwareLib.a mc68k/lib68kEmu.a synthLib/libsynthLib.a baseLib/libbaseLib.a libresample/libresample.a dsp56kBase/libdsp56kBase.a asmjit/libasmjit.a; do libs="$libs $B/$l"; done
+engine_library_paths build/x86
 T=build/test; mkdir -p "$T"
 S="-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -O1 -g -std=c++17 -pthread"
 N="${JE_NAME:-JE-8086}"
 g++ $S -Wall -Wextra -DJE_TEST -DJE_NAME="\"$N\"" -I"$SDK/framework" -I"$MV/wrapper" -Isrc -c src/JE8086Plugin.cpp -o "$T/plugin.o"
 g++ $S -DJE_EXPECT_NAME="\"$N\"" -I"$SDK/framework" -Isrc -c tests/host_test.cpp -o "$T/host_test.o"
-g++ $S -o "$T/jetest" "$T/plugin.o" "$T/host_test.o" -Wl,--start-group $libs -Wl,--end-group -ldl -lm
+g++ $S -o "$T/jetest" "$T/plugin.o" "$T/host_test.o" -Wl,--start-group "${engine_paths[@]}" -Wl,--end-group -ldl -lm
 pf="$(mktemp -d)"; trap 'rm -rf "$pf"' EXIT
 mkdir -p "$pf/VST/je8086"; cp -r "$ROMS" "$pf/VST/je8086/roms"; cp plugin.json "$pf/"
 set +e

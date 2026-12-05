@@ -1,3 +1,0 @@
-[submodule "source/asmjit"]
-	path = source/asmjit
-	url = https://github.com/dsp56300/asmjit.git

@@ -92,17 +92,60 @@ def bracket(d, x0, x1, y, text, col=INK, size=13):
     d.text((cx, y), text, font=f, fill=col, anchor="mm")
 
 
-# ---- knob (jeTrancy's 128-frame film strip, white or red cap) ---------------------------------------------------------
-def knob_strip(D, red=False):
-    """jeTrancy's knob, 128 frames of D x D (knob_page0.png white cap, knob_page1.png red cap: 210 px frames, 16 x 8)."""
-    src = Image.open(os.path.join(JT, "knob_page1.png" if red else "knob_page0.png")).convert("RGBA")
-    strip = Image.new("RGBA", (D, D * 128), (0, 0, 0, 0))
-    for i in range(128):
-        c, r = i % 16, i // 16
-        # the knob face is 116 px of the 210 px frame (shadow and padding round it): crop to 160 px so it fills the box
-        x, y = c * 210, r * 210
-        strip.paste(src.crop((x + 25, y + 25, x + 185, y + 185)).resize((D, D), Image.LANCZOS), (0, i * D))
+# ---- knob (jeTrancy's white or red cap) -------------------------------------------------------------------------------
+def knob_sheet(red):
+    with Image.open(os.path.join(JT, "knob_page1.png" if red else "knob_page0.png")) as image:
+        return image.convert("RGBA")
+
+
+def knob_frame(sheet, index):
+    # Keep the face and its shadow within the same 160 px crop on every frame.
+    x, y = index % 16 * 210, index // 16 * 210
+    return sheet.crop((x + 25, y + 25, x + 185, y + 185))
+
+
+def knob_strip(diameter, red=False, frames=128):
+    """Sample jeTrancy's 128 poses, including the minimum and maximum."""
+    sheet = knob_sheet(red)
+    strip = Image.new("RGBA", (diameter, diameter * frames))
+    for frame in range(frames):
+        image = knob_frame(sheet, round(frame * 127 / (frames - 1)))
+        strip.paste(image.resize((diameter, diameter), Image.LANCZOS), (0, frame * diameter))
     return strip
+
+
+def split_knob_strip(strip, frames):
+    """Keep the shared pixels once and crop every pose to the same changing rectangle."""
+    w, h = strip.width, strip.height // frames
+    poses = [strip.crop((0, i * h, w, (i + 1) * h)) for i in range(frames)]
+    body = poses[0].copy()
+    changes = Image.new("L", body.size)
+    for pose in poses[1:]:
+        for band in ImageChops.difference(body, pose).split():
+            changes = ImageChops.lighter(changes, band)
+    box = changes.getbbox()
+    if not box:
+        return None
+    # The body and animation must never blend over the same pixel.
+    body.paste((0, 0, 0, 0), box)
+    return body, film_strip([pose.crop(box) for pose in poses]), box
+
+
+def knob_body(diameter, red=False):
+    sheet = knob_sheet(red)
+    body = knob_frame(sheet, 64)
+    # Replace the vertical marker with the same region from a pose where it points down-left.
+    marker = (66, 0, 94, 77)
+    body.paste(knob_frame(sheet, 0).crop(marker), marker)
+    return body.resize((diameter, diameter), Image.LANCZOS)
+
+
+def knob_pointer(diameter, red=False):
+    pointer = Image.new("RGBA", (160, 160))
+    draw = ImageDraw.Draw(pointer)
+    draw.rounded_rectangle((76, 23, 82, 41), radius=1, fill=(185, 87, 79) if red else (216, 216, 216))
+    draw.rounded_rectangle((76, 46, 83, 71), radius=3, fill=(12, 12, 12))
+    return pointer.resize((diameter, diameter), Image.LANCZOS)
 
 
 def knob_scale(d, cx, cy, R, bipolar=False, col=INK_DIM):

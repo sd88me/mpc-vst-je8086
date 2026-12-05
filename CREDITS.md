@@ -2,10 +2,9 @@
 
 JE-8086 stands on the work of others. Each licence applies to its own part; the plugin as a whole is **GPL-3.0** (`LICENSE`).
 
-- **[gearmulator](https://github.com/dsp56300/gearmulator)** by Dieter Mueller (dsp56300) and contributors, **GPL-3.0**: the Roland JP-8000 emulation
-  (`jeLib`, the ESP voice ASIC emulator and its JIT, the H8S core, `rLib`) and the support libraries (`synthLib`, `baseLib`, `hardwareLib`). "JE-8086" is
-  gearmulator's name for its JP-8000 plugin. Vendored through [charlesvestal/gearmulator](https://github.com/charlesvestal/gearmulator), which carries the
-  ARM64 performance and correctness work of [schwung-je8086](https://github.com/charlesvestal/schwung-je8086) (upstream PRs #293, #294, #296, #297, #300).
+- **[Gearmulator 2.2.28](https://github.com/dsp56300/gearmulator/releases/tag/2.2.28)** by Dieter Mueller (dsp56300) and contributors, **GPL-3.0**.
+  It provides the JP-8000 emulation in `jeLib`, the ESP voice ASIC emulator and JIT, the H8/3002 core, `rLib`, and the framework libraries.
+  "JE-8086" is Gearmulator's name for its JP-8000 plugin.
 - **[schwung-je8086](https://github.com/charlesvestal/schwung-je8086)** by Charles Vestal, **GPL-3.0**: the JP-8000 parameter table (`src/dsp/jp8000_params.h`),
   the bank file reader (`src/dsp/jp8000_banks.h`), and the boot-time system settings and preset loading the engine follows.
 - **[dsp56300](https://github.com/dsp56300/dsp56300)** (its `dsp56kBase` and `asmjit`) and **[mc68k](https://github.com/dsp56300/mc68k)**, **GPL-3.0**;

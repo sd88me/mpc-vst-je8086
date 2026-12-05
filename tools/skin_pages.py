@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The JE-8086 2.0 skin pages. Each page's coordinates are defined once, here: a Page draws its static art (chassis, black section
-panels, print, knob scales, fader slots, the LCD) into a background PNG and records the live widgets (knob and fader film strips,
+panels, print, knob scales, fader slots, the LCD) into a background PNG and records the live widgets (knobs and faders,
 value labels, LED keys, LCD fields, list tiles) for TUI.json at exactly the same positions. Structure from JV-880 2.0's skin_pages.py.
 
 Tabs: MAIN, BANKS, OSC, FILTER / AMP, ENVELOPES, EFFECTS, PERFORM, CONTROL (3 sub-tabs), VELOCITY (3 sub-tabs).
@@ -9,12 +9,11 @@ the other tabs share a slim LCD with the bank and patch. Sections follow the JP-
 controls has its own black section (the MPC's bounds overlay frames it). Content area: 1280 x 628 (110 px down the screen).
 """
 import os, re
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
 import make_je_skin as art
 import make_tui as tui
 
-SKINS = tui.OUT
 _made = set()
 KD = 84                    # knob diameter
 LCD_TXT = "ff46ff6e"       # live LCD text
@@ -23,7 +22,7 @@ WHITE = "ffececec"
 
 def asset(name, make):
     if name not in _made:
-        make().save(os.path.join(SKINS, name))
+        make().save(os.path.join(tui.OUT, name))
         _made.add(name)
     return name
 
@@ -55,10 +54,10 @@ class Page:
         self.name, self.key_name, self.fn, self.sub = name, key_name, fn, sub
         self.bg = art.chassis()
         self.d = ImageDraw.Draw(self.bg)
-        self.kids, self.groups, self.qlink_rows, self.choices = [], [], [], {}
+        self.kids, self.groups, self.qlink_sections, self.qlink_rows, self.choices = [], [], [], [], {}
         self.sample, self.env_samples = {}, {}
         self.lcds = []
-        self.overlay = []          # shown over everything while kb_open = 1 (the +FAV naming keyboard)
+        self.overlay = []          # +FAV keyboard widgets, in page coordinates
 
     def inside(self, x, y):
         return any(r[0] - 2 <= x <= r[2] + 2 and r[1] - 2 <= y <= r[3] + 2 for r in self.lcds)
@@ -91,7 +90,28 @@ class Page:
             self.legend(cx, cy - int(D * 0.5) - 20, name, 14)   # the face is ~0.72 D; the scale ring at 0.5 D + 3
         art.knob_scale(self.d, cx, cy, D * 0.5 + 3, bip)
         comp = "knob%d%s" % (D, "r" if red else "")
-        tui.need_slider(comp, asset("knob_%d%s.png" % (D, "r" if red else ""), lambda: art.knob_strip(D, red)), D, D, "Vertical")
+        suffix = "%d%s.png" % (D, "r" if red else "")
+        if tui.PROFILE == "native":
+            pointer = asset("knob_pointer_" + suffix, lambda: art.knob_pointer(D, red))
+            body = asset("knob_body_" + suffix, lambda: art.knob_body(D, red))
+            tui.need_control(comp, D, D, "Knob", {"version": 4, "knobType": "RotatingImage",
+                             "foregroundImage": pointer, "backgroundImage": body, "imageScale": 1.0,
+                             "dragOrientation": "Vertical", "handleName": "Data"})
+        elif comp not in tui.CONTROLS:
+            frames = tui.KNOB_FRAMES[tui.PROFILE]
+            frame_suffix = "" if frames == 128 else "_%df" % frames
+            stem = "knob_" + suffix[:-4] + frame_suffix
+            pixels = art.knob_strip(D, red, frames)
+            parts = art.split_knob_strip(pixels, frames) if tui.PROFILE in tui.CROPPED_PROFILES else None
+            if parts:
+                body, poses, box = parts
+                static = asset(stem + "_body.png", lambda: body)
+                strip = asset(stem + "_poses.png", lambda: poses)
+                touch = asset(f"knob_touch_{frames}.png", lambda: Image.new("RGBA", (1, frames)))
+                tui.need_strip(comp, touch, D, D, frames, (static, strip, box))
+            else:
+                strip = asset(stem + ".png", lambda: pixels)
+                tui.need_strip(comp, strip, D, D, frames)
         self.kids.append(tui.entry(key, comp, {"version": 1, "handleName": "Data"}, "%d %d %d %d" % (cx - D // 2, cy - D // 2, D, D),
                                    remap=tui.P(key), focus="Yes"))
         if show_value:
@@ -110,9 +130,15 @@ class Page:
         ch = art.fader_cap(cw, red).height
         h = y1 - y0 + ch
         comp = "fader%dx%d%s" % (cw, h, "r" if red else "")
-        nf = min(128, 16384 // h)      # skin images stay under 16384 px tall (catalog_check): fewer frames on a long fader
-        tui.need_slider(comp, asset("fader_%dx%d%s.png" % (cw, h, "r" if red else ""), lambda: art.film_strip(
-            [art.fader_frame(cw, h, i / (nf - 1), red) for i in range(nf)])), cw, h, "Vertical", nf)
+        if tui.PROFILE in {"native", "compact"}:
+            thumb = asset("fader_thumb_%d%s.png" % (cw, "r" if red else ""), lambda: art.fader_cap(cw, red))
+            tui.need_control(comp, cw, h, "Slider", {"version": 3, "sliderType": "TrackAndThumb", "direction": "Vertical",
+                             "thumbImage": thumb, "thumbTrackVisible": False, "revealedImage": "", "handleName": "Data"})
+        else:
+            nf = min(128, 16384 // h)  # Maximum texture height in the MPC catalog.
+            strip = asset("fader_%dx%d%s.png" % (cw, h, "r" if red else ""), lambda: art.film_strip(
+                [art.fader_frame(cw, h, i / (nf - 1), red) for i in range(nf)]))
+            tui.need_strip(comp, strip, cw, h, nf)
         self.kids.append(tui.entry(key, comp, {"version": 1, "handleName": "Data"}, "%d %d %d %d" % (cx - cw // 2, y0 - ch // 2, cw, h),
                                    remap=tui.P(key), focus="Yes"))
         self.value(key, cx - 50, y1 + ch // 2 + 4, 100, 22, size=17.0, colour="ffb4bccc")
@@ -138,17 +164,56 @@ class Page:
         self.kids.append(tui.button(key, key, on, off, "%d %d %d %d" % (x - 6, y - 6, w + 12, h + 12)))
 
     def segments(self, key, x, y, w, h, labels=None, cols=None, gap=6, sel=0, row_gap=8, size=None):
-        """A radio group of LED keys, one per option (captions baked), in `cols` columns; returns the bottom y."""
+        """A radio group with shared key faces and a separate caption for each state."""
         opts = spec(key)[2]
         labels = labels or opts
         cols = cols or len(labels)
         rows = (len(labels) + cols - 1) // cols
         bw = (w - (cols - 1) * gap) // cols
+        faces = {}
+        captions = []
         for i, lb in enumerate(labels):
             r, c = divmod(i, cols)
             bx, by = x + c * (bw + gap), y + r * (h + row_gap)
-            on, off = self.keyimg(bx, by, bw, h, True, lb, size=size), self.keyimg(bx, by, bw, h, False, lb, size=size)
-            self.kids.append(tui.button("%s %d" % (key, i), key, on, off, "%d %d %d %d" % (bx - 6, by - 6, bw + 12, h + 12),
+            draw = art.lcd_key if self.inside(bx + 2, by + 2) else art.key
+            if draw not in faces:
+                faces[draw] = [draw(bw, h, lit, "", size=size) for lit in (True, False)]
+            images = [draw(bw, h, lit, lb, size=size) for lit in (True, False)]
+            captions.append((bx - 6, by - 6, draw, images))
+
+        # Clear the same caption rectangle in both faces. This keeps translucent
+        # pixels from the antialiased caption or key edge from being blended twice.
+        assets = {}
+        for draw, blanks in faces.items():
+            changed = Image.new("L", blanks[0].size)
+            for _, _, renderer, images in captions:
+                if renderer is draw:
+                    for blank, image in zip(blanks, images):
+                        for band in ImageChops.difference(blank, image).split():
+                            changed = ImageChops.lighter(changed, band)
+            box = changed.getbbox()
+            suffix = f"{draw.__name__}_{bw}x{h}"
+            if box:
+                suffix += "_" + "_".join(map(str, box))
+                for blank in blanks:
+                    blank.paste((0, 0, 0, 0), box)
+            backgrounds = [asset(f"segment_{suffix}_{state}.png", lambda im=im: im)
+                           for state, im in zip(("on", "off"), blanks)]
+            assets[draw] = backgrounds, box
+
+        for i, (bx, by, draw, images) in enumerate(captions):
+            (on, off), box = assets[draw]
+            name = f"{key} {i}"
+            if box:
+                left, top, right, bottom = box
+                caption_on, caption_off = [asset(f"segment_caption_{self.key_name}_{key}_{i}_{state}.png",
+                                                 lambda im=im: im.crop(box))
+                                           for state, im in zip(("on", "off"), images)]
+                self.kids.append(tui.button(name + " caption", key, caption_on, caption_off,
+                                            f"{bx + left} {by + top} {right - left} {bottom - top}",
+                                            button_id=i, group=len(labels), focus="No"))
+            # The full-size key stays above its caption and owns the focus area.
+            self.kids.append(tui.button(name, key, on, off, f"{bx} {by} {bw + 12} {h + 12}",
                                         button_id=i, group=len(labels)))
         self.choices[key] = opts or labels
         self.sample[key + "#"] = sel
@@ -176,16 +241,82 @@ class Page:
         self.kids.append(tui.button(key, key, on, off, "%d %d %d %d" % (x, y, w, h), focus="No"))
 
     def qlink_group(self, rect, keys):
-        x0, y0, x1, y1 = rect
-        self.groups.append("%d %d %d %d" % (x0, y0, x1 - x0, y1 - y0))
+        self.qlink_sections.append(rect)
         self.qlink_rows.append(keys)
 
-    def tab(self):
-        self.bgname = "bg_%s.png" % re.sub(r"[^a-z0-9]+", "_", self.name.lower()).strip("_")
-        self.bg.save(os.path.join(SKINS, self.bgname))
-        kids = [tui.entry("bg", "Image", {"version": 2, "imageType": "Regular", "colour": "0", "image": self.bgname}, "0 0 1280 628")] + self.kids + self.overlay
+    def qlink_bounds(self):
+        """Frame each panel's controls evenly, leaving room for printed captions."""
+        boxes = [tuple(map(int, kid["bounds"]["bounds"].split())) for kid in self.kids]
+        frames = []
+        for x0, y0, x1, y1 in self.qlink_sections:
+            controls = [(x, y, w, h) for x, y, w, h in boxes
+                        if x0 <= x + w / 2 < x1 and y0 <= y + h / 2 < y1]
+            left = min(x for x, y, w, h in controls)
+            top = min(y for x, y, w, h in controls)
+            right = max(x + w for x, y, w, h in controls)
+            bottom = max(y + h for x, y, w, h in controls)
+            # Keep each axis symmetric when there is less room at an edge.
+            dx = min(10, left, 1280 - right)
+            dy = min(24, top, 628 - bottom, max(10, top - y0), max(10, y1 - bottom))
+            frames.append("%d %d %d %d" % (left - dx, top - dy, right - left + 2 * dx, bottom - top + 2 * dy))
+        return frames
+
+    @property
+    def bgname(self):
+        return "bg_%s.png" % re.sub(r"[^a-z0-9]+", "_", self.name.lower()).strip("_")
+
+    def background_entries(self, base, bands):
+        def image_entry(name, filename, box):
+            x0, y0, x1, y1 = box
+            data = {"version": 2, "imageType": "Regular", "colour": "0", "image": filename}
+            return tui.entry(name, "Image", data, "%d %d %d %d" % (x0, y0, x1 - x0, y1 - y0))
+
+        if bands:
+            entries = [image_entry(f"bg {box[1]}", filename, box) for filename, box in bands]
+        else:
+            image = asset(base.bgname, lambda: base.bg)
+            entries = [image_entry("bg", image, (0, 0, *base.bg.size))]
+        if base is self:
+            return entries
+        box = ImageChops.difference(base.bg, self.bg).getbbox()
+        if box:
+            image = asset(self.bgname[:-4] + "_patch.png", lambda: self.bg.crop(box))
+            entries.append(image_entry("bg patch", image, box))
+        return entries
+
+    def tab(self, background):
+        kids = background + self.kids
+        self.groups = self.qlink_bounds()
         return {"version": 1, "tabName": self.key_name, "fnKeyIndex": self.fn, "fnKeySubIndex": self.sub,
                 "componentDefinition": tui.component(kids, background=tui.bg("ff1a2030")), "qlinkBoundsData": self.groups}
+
+
+def shared_backgrounds(pages):
+    """Share identical 32-row bands without resampling or changing any page pixels."""
+    width, height = pages[0].bg.size
+    runs = {}
+    for top in range(0, height, 32):
+        bottom = min(top + 32, height)
+        occupants = {}
+        for page in pages:
+            pixels = page.bg.crop((0, top, width, bottom)).tobytes()
+            occupants.setdefault(pixels, []).append(page)
+        for group in occupants.values():
+            bands = runs.setdefault(tuple(group), [])
+            if bands and bands[-1][1] == top:
+                bands[-1] = (bands[-1][0], bottom)
+            else:
+                bands.append((top, bottom))
+
+    result = {page: [] for page in pages}
+    for group, bands in runs.items():
+        source = group[0]
+        for top, bottom in bands:
+            box = (0, top, width, bottom)
+            filename = asset(f"{source.bgname[:-4]}_{top}_{bottom}.png", lambda: source.bg.crop(box))
+            for page in group:
+                result[page].append((filename, box))
+    return {page: sorted(bands, key=lambda band: band[1][1]) for page, bands in result.items()}
 
 
 # ---- shared parts ------------------------------------------------------------------------------------------------------
@@ -201,9 +332,7 @@ KB_ROWS = [("1234567890", ["kb_bksp"]), ("QWERTYUIOP", []), ("ASDFGHJKL-", []), 
 
 
 def keyboard(p):
-    """The naming keyboard for +FAV (Vavra's / Profit-5's): a full-page panel, the name being typed in an LCD, 42 rubber keys;
-    shown while kb_open = 1, over everything else on the page (added last)."""
-    ind = ["IndexedEnabling/1/2/%s" % tui.P("kb_open")]
+    """Draw the +FAV naming panel, its live LCD and the keyboard buttons."""
     def make_panel():
         img = art.chassis().convert("RGBA")
         art.section(img, 16, 8, 1264, 620)
@@ -212,18 +341,19 @@ def keyboard(p):
         art.lcd_screen(img, 300, 14, 1240, 82)
         return img.convert("RGB")
     p.overlay.append(tui.entry("kb panel", "Image", {"version": 2, "imageType": "Regular", "colour": "0",
-                                                     "image": asset("kb_panel.png", make_panel)}, "0 0 1280 628", ind=ind))
+                                                     "image": asset("kb_panel.png", make_panel)}, "0 0 1280 628"))
     lab = tui.label("Value", "320 22 900 52", remap=tui.P("fav_name"), just="left verticallyCentred", colour=LCD_TXT, style="Bold",
                     h=40.0, case="Original")
-    lab["bounds"] = tui.bounds("320 22 900 52", ind=ind)
     p.overlay.append(lab)
     p.sample["fav_name$"] = "Trancer Lead_"
     kw, kh, gap, x0, y0 = 98, 84, 8, 64, 104
 
     def kbkey(k, cap, x, y, w, red=False):
-        on = asset("kb_%dx%d_on_%s%s.png" % (w, kh, slug(cap), "_r" if red else ""), lambda: art.key(w, kh, True, cap, led=False, red=red, size=26 if len(cap) == 1 else 19))
-        off = asset("kb_%dx%d_off_%s%s.png" % (w, kh, slug(cap), "_r" if red else ""), lambda: art.key(w, kh, False, cap, led=False, red=red, size=26 if len(cap) == 1 else 19))
-        p.overlay.append(tui.button(k, k, on, off, "%d %d %d %d" % (x - 6, y - 6, w + 12, kh + 12), focus="No", ind=ind))
+        # slug("-") and slug("M") would refer to the same file on Windows.
+        caption_file = "dash" if cap == "-" else slug(cap)
+        on = asset("kb_%dx%d_on_%s%s.png" % (w, kh, caption_file, "_r" if red else ""), lambda: art.key(w, kh, True, cap, led=False, red=red, size=26 if len(cap) == 1 else 19))
+        off = asset("kb_%dx%d_off_%s%s.png" % (w, kh, caption_file, "_r" if red else ""), lambda: art.key(w, kh, False, cap, led=False, red=red, size=26 if len(cap) == 1 else 19))
+        p.overlay.append(tui.button(k, k, on, off, "%d %d %d %d" % (x - 6, y - 6, w + 12, kh + 12), focus="No"))
     for r, (chars, extra) in enumerate(KB_ROWS):
         y = y0 + r * (kh + gap)
         x = x0 + r * 30
@@ -317,8 +447,9 @@ def main_page():
     p.value("engine_stats", X0 + 360, Y0 + 82, X1 - X0 - 374, 40, just="right verticallyCentred", colour=LCD_TXT, size=18.0,
             style="Medium", case="Original", sample="DROPOUTS 0   CPU 50%")
     fav_keys(p, 1048, 36)
-    p.momentary("init_patch", 1048, 98, 96, 44, "RELOAD", size=15)
-    p.momentary("init_sound", 1160, 98, 96, 44, "INIT", size=15)
+    p.momentary("init_sound", 1048, 98, 64, 44, "INIT", size=14)
+    p.momentary("init_patch", 1120, 98, 64, 44, "RELOAD", size=14)
+    p.momentary("random_patch", 1192, 98, 64, 44, "RANDOM", size=13, red=True)
     # left: play-mode keys (the panel's KEY MODE / PANEL SELECT / ARPEGGIATOR)
     RX, RW, TOP = 20, 256, 158
     p.section(16, TOP, 284, 620)
@@ -383,8 +514,9 @@ def banks_page():
     p.momentary("patch_page_prev", 330, y, 130, 40, "< PAGE", size=14)
     p.value("patch_page_text", 470, y, 300, 40, colour=WHITE, size=17.0, sample="PAGE 1 / 4")
     p.momentary("patch_page_next", 780, y, 130, 40, "PAGE >", size=14)
-    p.momentary("random_patch", 1110, y - 4, 146, 48, "RANDOM", size=16, red=True)
-    p.qlink_group((16, 92, 1268, 624), ["bank_index", "preset", "patch_page_prev", "patch_page_next"])
+    p.d.text((1092, 561), "PAD FAVOURITES", font=art.font(13), fill=(236, 236, 236), anchor="mt")
+    p.segments("pad_fav_bank", 925, 581, 334, 32, labels=["OFF", "1-16", "17-32", "33-48", "49-64"], size=14)
+    p.qlink_group((16, 0, 1268, 628), ["bank_index", "preset", "patch_page_prev", "patch_page_next"])
     return p
 
 
@@ -408,7 +540,7 @@ def osc_page():
     p.toggle("osc2_sync", 788, Y(270), 120, 34, "SYNC")
     knob_row(p, 912, 1260, Y(192), [("osc2_range", "RANGE", .5), ("osc2_fine", "FINE / WIDE", .5)], D=74)
     knob_row(p, 912, 1260, Y(310), [("osc2_ctrl1", "CTRL 1", .4), ("osc2_ctrl2", "CTRL 2", .5)], D=74)
-    p.qlink_group((772, Y(92), 1264, Y(356)), ["osc2_range", "osc2_fine", "osc2_ctrl1", "osc2_ctrl2"])
+    p.qlink_group((772, Y(92), 1264, Y(368)), ["osc2_range", "osc2_fine", "osc2_ctrl1", "osc2_ctrl2"])
     # OSC COMMON
     p.section(16, Y(368), 1264, Y(620), "OSC COMMON", q=True)
     knob_row(p, 22, 820, Y(500), [("osc_balance", "OSC BALANCE", .5), ("cross_mod_depth", "X-MOD DEPTH", 0),

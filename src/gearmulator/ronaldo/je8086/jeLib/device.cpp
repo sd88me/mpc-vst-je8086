@@ -1,11 +1,17 @@
 #include "device.h"
 
 #include "je8086.h"
-
-#include <cstdlib>
-#include "jeThread.h"
-#include "jePipeline.h"
+#include "rom.h"
+#include "synthLib/deviceException.h"
 #include "synthLib/midiToSysex.h"
+
+#include "baseLib/filesystem.h"
+#include "dsp56kBase/logging.h"
+
+#include "synthLib/boardThread.h"
+
+#include <algorithm>
+#include <cmath>
 
 namespace
 {
@@ -15,79 +21,51 @@ namespace
 		const auto signExtended = static_cast<int32_t>(_d << 8) >> 8;
 		return static_cast<float>(signExtended) * scale;
 	}
+
+	// the PCM3001 converts 16 bits, left-justified in the ESP's 24-bit word
+	inline int32_t floatToAdcWord(const float _v)
+	{
+		const auto s = static_cast<int32_t>(std::lround(std::clamp(_v, -1.0f, 32767.0f / 32768.0f) * 32768.0f));
+		return s * 256;
+	}
 }
 
 namespace jeLib
 {
-	/* The pipeline hands one sample over for every sample rendered, taken this
-	 * many samples late. It only has to cover what is in flight; two is enough,
-	 * and a constant delay is what makes the output bit-exact against serial. */
-	static constexpr int64_t g_pipelineDelaySamples = 2;
-
-	constexpr uint8_t g_paramPageMasterVolume = 6;
+	constexpr uint8_t g_paramPageCustom = 6;
 	constexpr uint8_t g_paramIndexMasterVolume = 0;
+	constexpr uint8_t g_paramIndexInputLevel = 1;	// INST/LOWER, VOCAL/UPPER at 2
 
 	Device::Device(const synthLib::DeviceCreateParams& _params) : synthLib::Device(_params)
 	{
-		const auto ramDataFilename = _params.homePath.empty() ? "ram_dump.bin" : _params.homePath + "/roms/ram_dump.bin";
-		m_je8086.reset(new Je8086(_params.romData, ramDataFilename));
+		const auto romSize = _params.romData.size();
+		if (romSize != Rom::RomSizeKeyboard && romSize != Rom::RomSizeRack)
+			throw synthLib::DeviceException(synthLib::DeviceError::FirmwareMissing, "Unsupported firmware image. The JP-8000 needs its 512 KB flash, the JP-8080 a complete 1 MB flash dump.");
 
-		if (m_je8086->hasDoneFactoryReset())
+		const auto ramName = romSize == Rom::RomSizeRack ? "ram_dump_8080.bin" : "ram_dump.bin";
+		const auto ramDataFilename = _params.homePath.empty() ? ramName : _params.homePath + "/roms/" + ramName;
+
+		std::vector<uint8_t> ram;
+		baseLib::filesystem::readFile(ram, ramDataFilename);
+
+		if (ram.size() != Je8086::RamSize)
 		{
-			m_je8086.reset();
-			m_je8086.reset(new Je8086(_params.romData, ramDataFilename));
+			ram = Je8086::createFactoryRam(_params.romData);
+			if (!baseLib::filesystem::writeFile(ramDataFilename, ram))
+				LOG("Failed to write " << ramDataFilename);
 		}
 
-		/* Opt in to the parallel ASIC pipeline (see jePipeline.h). Off unless asked
-		 * for, and only worth asking for where one core cannot render the chain in
-		 * real time -- an SBC, not a desktop. Measured on a Pi 4 through a CLAP
-		 * host: 0.7x real time without it, which is unusable; 1.8x with it.
-		 *
-		 * The count arrives through DeviceCreateParams, which the plugin fills in
-		 * from its own settings. It has to be decided here, before the engine
-		 * thread exists, because the pipeline delivers audio on a fixed delay that
-		 * forms part of the latency we report. */
-		if (_params.dspThreads > 1)
-		{
-			std::vector<int> bounds;
-			for (uint32_t i = 1; i < _params.dspThreads && i < 4; ++i)
-				bounds.push_back(static_cast<int>(i));
-			m_je8086->requestParallelPipeline(bounds, {}, g_pipelineDelaySamples);
-		}
-		/* Local override for benchmarking and the Move build, which know the
-		 * hardware and do not go through the plugin settings. Not upstreamed. */
-		else if (const char* bounds = getenv("JE_PIPELINE"))
-		{
-			const auto parse = [](const char* _s)
-			{
-				std::vector<int> v;
-				if (!_s) return v;
-				int n = 0; bool any = false;
-				for (const char* c = _s;; ++c)
-				{
-					if (*c >= '0' && *c <= '9') { n = n * 10 + (*c - '0'); any = true; }
-					else { if (any) v.push_back(n); n = 0; any = false; if (!*c) break; }
-				}
-				return v;
-			};
-			const auto latency = getenv("JE_PIPELINE_LATENCY") ? atoll(getenv("JE_PIPELINE_LATENCY")) : 64;
-			m_je8086->requestParallelPipeline(parse(bounds), parse(getenv("JE_PIPELINE_CORES")), latency);
-		}
+		m_je8086.reset(new Je8086(_params.romData, ram));
 
-		m_thread.reset(new JeThread(*m_je8086));
+		m_thread.reset(new synthLib::BoardThread<Je8086>(*m_je8086, "JE8086"));
 
-		m_paramChangedListener.set(m_sysexRemote.evParamChanged, [this](const uint8_t _page, const uint8_t _index, const int32_t& _value)
+		m_paramChangedListener.set(m_frontPanel.evParam, [this](const uint8_t _page, const uint8_t _index, const int32_t& _value)
 		{
 			onParamChanged(_page, _index, _value);
 		});
 
-		m_buttonChangedListener.set(m_sysexRemote.evButtonChanged, [this](const uint32_t _buttonIndex, const bool _pressed)
-		{
-			m_je8086->setButton(static_cast<devices::SwitchType>(_buttonIndex), _pressed);
-		});
-
-		// inform UI about default master volume
-		createMasterVolumeMessage(m_midiOut);
+		// inform UI about default master volume and input levels
+		createCustomParameterMessages(m_midiOut);
 	}
 
 	Device::~Device()
@@ -103,7 +81,7 @@ namespace jeLib
 
 	bool Device::isValid() const
 	{
-		return true;
+		return m_je8086 != nullptr;
 	}
 
 	bool Device::getState(std::vector<uint8_t>& _state, synthLib::StateType _type)
@@ -113,13 +91,15 @@ namespace jeLib
 		if (!m_state.createSystemDump(results.emplace_back(synthLib::MidiEventSource::Device)))
 			results.pop_back();
 
-		createMasterVolumeMessage(results);
+		createCustomParameterMessages(results);
 
 		if (!m_state.createTempPerformanceDumps(results))
 			return false;
 
 		for (const auto& result : results)
 			_state.insert(_state.end(), result.sysex.begin(), result.sysex.end());
+
+		_state.insert(_state.end(), m_otherModelSystemDump.begin(), m_otherModelSystemDump.end());
 		return true;
 	}
 
@@ -136,9 +116,30 @@ namespace jeLib
 			return false;
 
 		m_masterVolume = -1.0f;
+		m_inputLevel = {-1, -1};
+		m_otherModelSystemDump.clear();
 
 		for (auto& message : messages)
 		{
+			// A ROM switch hands over the system block of the other model, whose bytes mean something else here: byte 9
+			// is unused on the JP-8080 and holds OFF, which is the JP-8000's Remote Ctrl CH (BUG-10512). This model keeps
+			// its own settings, the other one gets its block back when the ROM is switched back
+			if (State::isSystemDump(message, !m_je8086->isRack()))
+			{
+				m_otherModelSystemDump = std::move(message);
+				continue;
+			}
+
+			// up to 2.2.26 the master volume was F0 7D 05 <page:2> <index:2> <value:8> F7, the front panel Param frame
+			// has the same payload
+			if (message.size() == 16 && message[0] == 0xf0 && message[1] == 0x7d && message[2] == 0x05)
+			{
+				synthLib::SysexBuffer tagged(std::begin(synthLib::fp::g_header), std::end(synthLib::fp::g_header));
+				tagged.push_back(static_cast<uint8_t>(synthLib::fp::Type::Param));
+				tagged.insert(tagged.end(), message.begin() + 3, message.end());
+				message = std::move(tagged);
+			}
+
 			synthLib::SMidiEvent e(synthLib::MidiEventSource::Host);
 			e.sysex = std::move(message);
 
@@ -146,23 +147,30 @@ namespace jeLib
 			// is never processed, the state will be lost
 			m_state.receive(e.sysex);
 
-			if (!m_sysexRemote.receive(e.sysex))
-				m_midiIn.emplace_back(e);
+			m_frontPanel.receive(e.sysex);
+			m_midiIn.emplace_back(e);
 		}
 
 		// if master volume was not part of the state, set it to 1.0f to keep compatibility with older versions that did not store it
 		if (m_masterVolume < 0)
 			m_masterVolume = 1.0f;
 
-		// feed master volume to the UI directly because there is no request message for it
-		createMasterVolumeMessage(m_midiOut);
+		// neither were the input levels
+		for (auto& level : m_inputLevel)
+		{
+			if (level < 0)
+				level = 64;
+		}
+
+		// feed master volume and input levels to the UI directly because there is no request message for them
+		createCustomParameterMessages(m_midiOut);
 
 		return true;
 	}
 
 	uint32_t Device::getChannelCountIn()
 	{
-		return 2;
+		return m_je8086->isRack() ? 2 : 0;
 	}
 
 	uint32_t Device::getChannelCountOut()
@@ -170,42 +178,16 @@ namespace jeLib
 		return 2;
 	}
 
-	bool Device::setDspClockPercent(uint32_t _percent)
-	{
-		return false;
-	}
-
-	uint32_t Device::getDspClockPercent() const
-	{
-		return 100;
-	}
-
 	uint64_t Device::getDspClockHz() const
 	{
 		return 88'000'000;
 	}
 
-	uint32_t Device::getMaxDspThreads() const
-	{
-		return 4;	// H8S+ASIC0 | ASIC1 | ASIC2 | ASIC3
-	}
-
 	uint32_t Device::getInternalLatencyMidiToOutput() const
 	{
-		// 4.5 ms, plus the pipeline's fixed delivery delay when it is running.
-		return static_cast<uint32_t>(getSamplerate() * 4.5f / 1000.0f) + pipelineDelay();
-	}
-
-	uint32_t Device::getInternalLatencyInputToOutput() const
-	{
-		/* Only our own delay is reported here. Whatever the audio path costs
-		 * without the pipeline is unchanged and unmeasured, so it stays 0. */
-		return pipelineDelay();
-	}
-
-	uint32_t Device::pipelineDelay() const
-	{
-		return m_je8086 && m_je8086->hasParallelPipeline() ? static_cast<uint32_t>(g_pipelineDelaySamples) : 0;
+		// 4.5 ms, set while the Legacy resampler was the only one, minus its 0.5 ms that the plugin did not report then and
+		// reports on its own now (EMU-103)
+		return static_cast<uint32_t>(getSamplerate() * 4.0f / 1000.0f);
 	}
 
 	void Device::readMidiOut(std::vector<synthLib::SMidiEvent>& _midiOut)
@@ -220,42 +202,76 @@ namespace jeLib
 
 	void Device::processAudio(const synthLib::TAudioInputs& _inputs, const synthLib::TAudioOutputs& _outputs, const size_t _samples)
 	{
-		/* We are on the host's audio thread here, and it is the only place we ever
-		 * see how the host schedules it. The pipeline's workers mirror it one step
-		 * below; without that the host's realtime thread blocks on SCHED_OTHER
-		 * workers, which is priority inversion and sounds exactly like the plugin
-		 * being too slow. No-op when there is no pipeline or no realtime host. */
-		pipelineAdoptHostSchedule();
+		auto* profile = m_je8086->renderProfile();
+		const auto start = profile ? RenderProfile::threadCpuNanoseconds() : 0;
+		// the JP-8080's A/D converter: left INST/LOWER, right VOCAL/UPPER
+		const std::pair<int32_t, int32_t>* input = nullptr;
 
-		m_thread->processSamples(static_cast<uint32_t>(_samples), getExtraLatencySamples(), m_midiIn, m_midiOut);
-		m_midiIn.clear();
+		if (m_je8086->isRack())
+		{
+			const float gainL = static_cast<float>(m_inputLevel[0]) / 64.0f;
+			const float gainR = static_cast<float>(m_inputLevel[1]) / 64.0f;
 
-		auto& sampleBuffer = m_thread->getSampleBuffer();
+			m_input.resize(_samples);
+
+			for (size_t i=0; i<_samples; ++i)
+			{
+				m_input[i].first = _inputs[0] ? floatToAdcWord(_inputs[0][i] * gainL) : 0;
+				m_input[i].second = _inputs[1] ? floatToAdcWord(_inputs[1][i] * gainR) : 0;
+			}
+
+			input = m_input.data();
+		}
+
+		const auto* frames = m_thread->process(static_cast<uint32_t>(_samples), getExtraLatencySamples(), m_midiIn, m_midiOut, input);
 
 		for (size_t i=0; i<_samples; ++i)
 		{
-			const auto s = sampleBuffer.pop_front();
+			const auto& s = frames[i];
 
 			_outputs[0][i] = dspWordToFloat(s.first) * m_masterVolume;
 			_outputs[1][i] = dspWordToFloat(s.second) * m_masterVolume;
 		}
+		if (start)
+		{
+			const auto end = RenderProfile::threadCpuNanoseconds();
+			if (end >= start)
+				profile->audioNanoseconds += end - start;
+		}
+	}
+
+	void Device::onTransportDiscontinuity(const synthLib::SMidiEvent& _ev)
+	{
+		m_midiIn.emplace_back(_ev);
 	}
 
 	bool Device::sendMidi(const synthLib::SMidiEvent& _ev, std::vector<synthLib::SMidiEvent>& _response)
 	{
-		if (!m_sysexRemote.receive(_ev.sysex))
-			m_midiIn.emplace_back(_ev);
+		// the firmware answers an RQ1 a while later
+		if (auto matcher = State::createReplyMatcher(_ev.sysex))
+			expectReply(_ev.source, std::move(matcher));
+
+		// the master volume is applied here, everything goes to the board too: it consumes the panel frames on the
+		// emulation thread, see Je8086::addMidiEvent
+		m_frontPanel.receive(_ev.sysex);
+		m_midiIn.emplace_back(_ev);
 		m_state.receive(_ev);
 		return true;
 	}
 
-	void Device::onParamChanged(uint8_t/* _page*/, uint8_t/* _index*/, const int32_t _value)
+	void Device::onParamChanged(uint8_t/* _page*/, const uint8_t _index, const int32_t _value)
 	{
-		m_masterVolume = static_cast<float>(_value) * 0.01f;
+		if (_index == g_paramIndexMasterVolume)
+			m_masterVolume = static_cast<float>(_value) * 0.01f;
+		else if (_index >= g_paramIndexInputLevel && _index < g_paramIndexInputLevel + m_inputLevel.size())
+			m_inputLevel[_index - g_paramIndexInputLevel] = _value;
 	}
 
-	void Device::createMasterVolumeMessage(std::vector<synthLib::SMidiEvent>& _messages) const
+	void Device::createCustomParameterMessages(std::vector<synthLib::SMidiEvent>& _messages) const
 	{
-		SysexRemoteControl::sendSysexParameter(_messages, g_paramPageMasterVolume, g_paramIndexMasterVolume, static_cast<int32_t>(m_masterVolume * 100.0f));
+		synthLib::fp::sendParam(_messages, g_paramPageCustom, g_paramIndexMasterVolume, static_cast<int32_t>(m_masterVolume * 100.0f));
+
+		for (size_t i=0; i<m_inputLevel.size(); ++i)
+			synthLib::fp::sendParam(_messages, g_paramPageCustom, static_cast<uint8_t>(g_paramIndexInputLevel + i), m_inputLevel[i]);
 	}
 }

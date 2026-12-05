@@ -3,9 +3,9 @@
 A Roland JP-8000 emulation that runs as a plugin instrument on **Akai MPC Gen2 standalone devices** (MPC Live III and other aarch64 MPCs),
 with a full touchscreen editor and Q-Link control.
 
-It runs the JP-8000's original firmware on [gearmulator](https://github.com/dsp56300/gearmulator)'s emulation of the synth's chips.
-The ARM64 speed-ups come from [schwung-je8086](https://github.com/charlesvestal/schwung-je8086). The look comes from gearmulator's
-"jeTrancy" JE-8086 skin.
+It runs the JP-8000's original firmware on the H8/3002 and ESP emulation from [Gearmulator 2.2.28](https://github.com/dsp56300/gearmulator/releases/tag/2.2.28).
+The port uses the parameter table, bank reader and boot setup from [schwung-je8086](https://github.com/charlesvestal/schwung-je8086).
+The look comes from Gearmulator's "jeTrancy" JE-8086 skin.
 
 ![MAIN page on an MPC Live III](docs/screenshots/main.png)
 
@@ -43,9 +43,11 @@ There are two plugin formats. Use one of them, not both: they are the same plugi
 | Plugin format | Zip | How it is installed | Plugin folder |
 |---|---|---|---|
 | **SDK format** (MPC OS 3.10.1 or later) | `JE-8086-<version>-mpc-sdk.zip` | By hand: unzip it, copy the folder `sd88me - VST - JE-8086` into `VST2 Plugins` at the root of a drive the MPC can see, turn on **Preferences > Enhancements (Beta) > Enable Enhancements** and **External Plugin Support**, and restart the MPC | `VST2 Plugins/sd88me - VST - JE-8086/` on that drive |
-| **Older format** (plugins listed in `MPC.settings`) | `JE-8086-<version>-mpc-aarch64.zip` | With the **OpenMPC Plugin Manager**, or by hand over SSH with the zip's `install.sh` (needs root access; on a Live III add `-t /nvme/Synths`) | `sd88me - VST - JE-8086/` in the Synths folder it was installed to |
+| **OpenMPC format** | `JE-8086-<version>-mpc-aarch64.zip` | With the **OpenMPC Plugin Manager** or the ZIP's `install.sh` over SSH with root access. The installer detects an existing `VST2 Plugins` folder on MPC OS 3.10.1 and later. | `sd88me - VST - JE-8086/` under `VST2 Plugins` or the legacy `Synths` location |
 
 Both zips are on [Releases](https://github.com/sd88me/mpc-vst-je8086/releases).
+
+On MPC One Gen 2 firmware 3.10.1.12, use the SDK ZIP in `VST2 Plugins`. The OpenMPC 1.1.0 upgrade preserved the installed data, and its resulting folder loaded from `VST2 Plugins`. The legacy `Synths` registration failed to load on this firmware. [Device results](docs/tests/2026-12-05-release-follow-up.md#openmpc-upgrade)
 
 ### Adding your ROM
 Put your ROM files in the plugin folder's `je8086/roms/` (the zip already has the folder), for example
@@ -60,6 +62,32 @@ JE-8086, so copy the ROM by hand after installing.
   your favourites.
 
 Load **JE-8086** on a plugin track. The firmware boots in about a second; if the status line on MAIN says no ROM was found, check the ROM folder.
+
+### Skin memory profiles for local builds
+
+SDK builds from the current source tree use `reference` by default. This is the profile verified with Pad Favourites on MPC One Gen 2 firmware 3.10.1.12. The packaged 1.1.0 SDK release uses `cropped`, which keeps all 128 rotary poses and animates only the area that changes. The `shared` profile keeps the same knobs and faders and reuses identical background bands across pages. The `compact` profile combines shared backgrounds, 65 rotary poses and SDK faders with a single moving cap image.
+
+| Profile | Rotary knobs and faders | Decoded images, RGBA estimate |
+|---|---|---:|
+| `cropped` | 128-pose cropped knobs and original faders | 74.2 MiB |
+| `shared` | 128-pose cropped knobs, original faders and shared background bands | 70.4 MiB |
+| `cropped-65` | 65-pose cropped knobs and original faders | 61.1 MiB |
+| `compact` | 65-pose cropped knobs, native faders and shared background bands | 50.7 MiB |
+| `reference` (current SDK build default) | 128-pose knobs and original faders, with separate page backgrounds | 97.8 MiB |
+| `optimized` | 128-pose knobs and original faders, with shared page backgrounds | 88.8 MiB |
+| `65` | 65-pose knobs and original faders | 68.4 MiB |
+| `33` | 33-pose knobs and original faders | 58.0 MiB |
+| `native` | SDK rotating pointers and moving fader caps | 41.3 MiB |
+
+Use `JE_SKIN_PROFILE=shared ./build-sdk.sh` or `JE_SKIN_PROFILE=compact ./build-sdk.sh` to select one of these profiles for an SDK build. To compare skins with the same binary, generate each variant in a separate directory. Pillow is required for skin generation.
+
+```bash
+python3 tools/make_tui.py --profile native --output build/skin-native --preview-dir build/preview-native
+```
+
+The estimates count each referenced image once at four bytes per pixel. All profiles except `reference` share about 9 MiB of background surfaces. For a hardware A/B, compare `MemAvailable`, MPC application PSS and the filmstrip cache before loading, after visiting all tabs, and after closing the skin and removing the instances. Verify knob and fader travel, double-tap overlays, and physical Q-Links in the MPC application.
+
+The 128-pose `cropped` skin used 14.6 MiB less filmstrip cache than `optimized` on MPC One Gen 2. [Hardware validation](docs/gearmulator-2.2.28.md#full-128-pose-mpc-validation)
 
 ## Backing up your favourites and sounds
 
@@ -114,14 +142,23 @@ Then remove JE-8086 from its tracks and add it again (or reopen the project), so
 - A new instance starts in SINGLE key mode with the panel on both parts and the arpeggiator off.
 
 ## Building from source
-You need Docker, Python 3 with Pillow, the Akai MPC Plugin SDK (`SDK`) and a checkout of [mpc-vst-plugins](https://github.com/sd88me/mpc-vst-plugins)
-(`MPC_VST`).
+
+The engine builds as C++20 with a native ESP JIT backend. The SDK front end retains its C++17 build.
+Use Bash on Linux or WSL with Git, Docker and Python 3 with Pillow. The native tests also need G++, CMake, Ninja, and a JP-8000 ROM you supply via `JE_ROMS` (default `~/roms/JP800015`). Check out the [MPC Plugin SDK 1.1](https://github.com/inmusic-software/mpc-plugin-builder-sdk/tree/c2a720c87dd68cec2d95fe0382099f9b279c3707) and the [OpenMPC build and release tools](https://github.com/open-mpc/mpc-vst-plugins).
+
+```bash
+mkdir -p build/deps
+git clone https://github.com/inmusic-software/mpc-plugin-builder-sdk.git build/deps/mpc-plugin-builder-sdk
+git -C build/deps/mpc-plugin-builder-sdk checkout --detach c2a720c87dd68cec2d95fe0382099f9b279c3707
+git clone https://github.com/open-mpc/mpc-vst-plugins.git build/deps/mpc-vst-plugins
+./build-sdk.sh test  # x86 host tests (ASan/UBSan) and SDK 1.1 host_sim
+./build-sdk.sh       # ARM64 plugin folder in build/sdk/
+tools/package.sh     # ARM64 OpenMPC and SDK ZIPs with SHA-256 checksums in dist/
 ```
-./build-sdk.sh test           # x86 host tests (ASan/UBSan) and the SDK's host_sim
-./build-sdk.sh                # aarch64 plugin folder in build/sdk/
-tools/package.sh              # dist/JE-8086-<version>-mpc-aarch64.zip and -mpc-sdk.zip
-```
-The skin is generated: `tools/make_tui.py --preview` writes `skins/` and mock-ups in `docs/skin-preview/`.
+
+Set `MPC_SDK` or `MPC_VST` to use an existing checkout. `./build-sdk.sh stage <arm64-binary>` validates and stages a Release binary built with another cross-compiler. After a successful build, use `SKIP_BUILD=1 tools/package.sh` to package that same binary. The SDK validator checks the ARM64 folder, manifest, binary and skin. Use `tools/make_tui.py --preview` to regenerate the skin and its previews.
+
+The SDK package targets ARM64 standalone MPCs with MPC OS 3.10.1 or later and External Plugin Support enabled. MPC Sample supports effects only.
 
 ## Credits
 JE-8086 for MPC is built on other people's work. See [CREDITS.md](CREDITS.md) for the details.

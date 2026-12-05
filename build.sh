@@ -7,6 +7,7 @@
 # MPC_VST: checkout of mpc-vst-plugins (default ~/mpc-vst-plugins).
 set -euo pipefail
 cd "$(dirname "$0")"
+source tools/engine-libs.sh
 MPC_VST="${MPC_VST:-$HOME/mpc-vst-plugins}"
 IMAGE=xenia-a64-builder
 
@@ -14,8 +15,7 @@ merge() {   # merge <ar> <build dir>
   local AR="$1" B="$2" out="vst/build/engine/libje8086_all.a"
   mkdir -p vst/build/engine
   { echo "CREATE $out"
-    for l in libje8086_dsp.a jeLib/libjeLib.a rLib/librLib.a esp/libesp.a hardwareLib/libhardwareLib.a mc68k/lib68kEmu.a synthLib/libsynthLib.a baseLib/libbaseLib.a \
-             libresample/libresample.a dsp56kBase/libdsp56kBase.a asmjit/libasmjit.a; do
+    for l in "${engine_libraries[@]}"; do
       [ -f "$B/$l" ] || { echo "missing $B/$l" >&2; exit 1; }
       echo "ADDLIB $B/$l"
     done

@@ -1,10 +1,9 @@
-/* JE-8086 for MPC: gearmulator's Roland JP-8000 emulation (jeLib: the JP-8000's H8S firmware plus its four ESP voice ASICs) as an
+/* JE-8086 for MPC: gearmulator's Roland JP-8000 emulation (H8/3002 and four ESP voice ASICs) as an
  * mpc-vst-plugins engine (wrapper/engine.h). GPL-3.0.
  *
  * One emulator thread per instance runs jeLib::Device through gearmulator's synthLib::Plugin (which resamples the JP-8000's
- * 88.2 kHz to the host's 44.1 kHz), fills a ring of int16 stereo, and render() only drains it. With JE_DSP_THREADS (default
- * kDefaultThreads) above 1 the device splits its four ASICs over that many threads (jeLib's JePipeline), which is what makes it
- * real time on an ARM core. Everything the host does reaches the firmware as MIDI or Roland DT1 sysex queued from the host's
+ * 88.2 kHz to 44.1 kHz), fills a ring of int16 stereo, and render() only drains it. Everything the host does reaches
+ * the firmware as MIDI or Roland DT1 sysex queued from the host's
  * thread: notes on the remote control channel (the panel keyboard path: arpeggiator, key mode), parameters as DT1s into the temp
  * performance, presets as their DT1s re-addressed from the user area to the temp area (what gearmulator's editor does).
  * The parameter table (address, range) is schwung-je8086's (src/dsp/jp8000_params.h); its bank reader is jp8000_banks.h.
@@ -22,6 +21,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <exception>
+#include <linux/futex.h>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -30,17 +30,20 @@
 #include <sys/syscall.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 extern "C" {
 #include "engine.h"
 }
 
+#include "baseLib/sha256.h"
 #include "synthLib/device.h"
 #include "synthLib/midiTypes.h"
 #include "synthLib/plugin.h"
 #include "synthLib/romLoader.h"
 #include "jeLib/device.h"
+#include "jeLib/je8086.h"
 #include "jeLib/rom.h"
 #include "jeLib/romloader.h"
 #include "jeLib/state.h"
@@ -53,10 +56,13 @@ extern "C" {
 namespace {
 
 constexpr int kRate = 44100, kBlock = 128;
+static_assert(sizeof(std::atomic<int>) == sizeof(int) && std::atomic<int>::is_always_lock_free,
+              "Audio wakeups require a Linux futex word");
 constexpr int kRingFrames = 16384;              // power of two
 constexpr int kTargetFill = 1536;               // frames the emulator thread keeps queued (~35 ms)
+constexpr int kOfflineReserve = 4 * kBlock;     // keep audio queued for the first live callback after a bounce
 constexpr int kBoostFill = 2688;                // ~60 ms, for 400 ms after a sound load, SysEx or program change
-constexpr int kDefaultThreads = 1;              // one A76 core of a Live III runs it at ~1.7x real time; JE_DSP_THREADS=2..4 splits the ASICs (jeLib JePipeline)
+constexpr long long kParkAfterMs = 20;           // park only after several normal host callback periods
 constexpr int kRemoteCh = 2;                    // MIDI channel 3: the panel keyboard path (arp, key mode); see child_boot_force_system in schwung
 constexpr uint32_t ADDR_TEMP = 0x01000000u;
 constexpr uint32_t T_COMMON = 0x0000u, T_PART_UP = 0x1000u, T_PART_LO = 0x1100u, T_PATCH_UP = 0x4000u, T_PATCH_LO = 0x4200u;
@@ -64,6 +70,29 @@ constexpr int COMMON_LEN = 36, PART_LEN = 7, PATCH_LEN = 239;
 enum { IMG_COMMON = 1, IMG_PART_UP = 2, IMG_PART_LO = 4, IMG_PATCH_UP = 8, IMG_PATCH_LO = 16, IMG_ALL = 31 };
 
 FILE *g_log = nullptr;
+std::mutex g_log_users_mutex;
+unsigned g_log_users = 0;
+
+class LogUser {
+public:
+    LogUser() {
+        std::lock_guard<std::mutex> lock(g_log_users_mutex);
+        if (g_log_users++ != 0) return;
+        const char *path = getenv("JE_LOG");
+        g_log = fopen(path ? path : "/tmp/je8086.log", "a");
+    }
+
+    ~LogUser() {
+        std::lock_guard<std::mutex> lock(g_log_users_mutex);
+        if (--g_log_users != 0 || !g_log) return;
+        fclose(g_log);
+        g_log = nullptr;
+    }
+
+    LogUser(const LogUser &) = delete;
+    LogUser &operator=(const LogUser &) = delete;
+};
+
 void xlog(const char *fmt, ...) {
     if (!g_log) return;
     va_list ap;
@@ -130,23 +159,51 @@ struct Image {                  // the temp performance, linear bytes
     uint8_t patch[2][PATCH_LEN] = {};
 };
 
+// One waiter and one or more signallers. Both sides exchange on the same word:
+// a signal before arming publishes progress to the recheck, and a signal after
+// arming clears the word even if the waiter has yet to enter the kernel.
+struct AudioWake {
+    std::atomic<int> armed{0};
+
+    void arm() { armed.exchange(1, std::memory_order_acq_rel); }
+    void wait(const timespec *timeout = nullptr) {
+        syscall(SYS_futex, &armed, FUTEX_WAIT_PRIVATE, 1, timeout, nullptr, 0);
+    }
+    void signal() {
+        if (armed.exchange(0, std::memory_order_acq_rel))
+            syscall(SYS_futex, &armed, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+    }
+    void disarm() { armed.exchange(0, std::memory_order_acq_rel); }
+};
+
+struct BankCatalog {
+    std::string dir;
+    baseLib::SHA256 rom;
+    std::vector<jpbank::BankFile> files;
+    std::vector<jpbank::Bank> banks;
+};
+
 struct Inst {
+    // The emulation thread is joined before the instance releases its log.
+    LogUser log_user;
     std::string dir;
     std::thread th;
     std::atomic<bool> stop{false}, ready{false}, failed{false};
 
     std::vector<int16_t> ring = std::vector<int16_t>(kRingFrames * 2);
     std::atomic<uint32_t> wr{0}, rd{0};
+    AudioWake offlineWake, producerWake;
     std::atomic<uint32_t> underruns{0};
     std::atomic<uint32_t> ring_min{0xffffffffu};   // lowest fill render() saw since the last 5 s report
     std::atomic<uint32_t> burst_max{0};            // largest host read since then
-    std::atomic<int> emu_cpu{0}, threads{kDefaultThreads};
+    std::atomic<int> emu_cpu{0};
 
     std::mutex qm;
     std::vector<Cmd> q;
 
     /* UI side */
     std::atomic<int> bank{0}, preset{0}, page{0}, bank_page{0}, gain{100}, part{2};   // part: 0 UPPER, 1 LOWER, 2 BOTH (the default: edits reach both parts)
+    std::atomic<int> next_midi_bank{-1};
     /* the host's transport (HAS_SONG_POS, as Vavra): the arpeggiator, delay / chorus / LFO sync follow MPC's tempo through
      * gearmulator's MIDI clock (the system's MIDI SYNC is on) */
     std::atomic<double> host_bpm{0.0}, host_ppq{-1.0};
@@ -168,10 +225,15 @@ struct Inst {
     std::mutex sm;              // everything below
     char status[96] = "Starting...";
     char rom_name[96] = "";
-    std::vector<jpbank::Bank> banks;
+    std::shared_ptr<const BankCatalog> catalog;
     std::string cur_name;
     Image img;
     int img_valid = 0;
+
+    const std::vector<jpbank::Bank>& banks() const {
+        static const std::vector<jpbank::Bank> empty;
+        return catalog ? catalog->banks : empty;
+    }
 
     void bump() { rev.fetch_add(1, std::memory_order_relaxed); }
     void set_status(const char *s) {
@@ -249,20 +311,38 @@ synthLib::SMidiEvent sysex(const Msg &m) {
     return e;
 }
 
-void tune_thread(const char *name) {
+cpu_set_t tune_thread(const char *name) {
     pthread_setname_np(pthread_self(), name);
-    // Gen2 is big.LITTLE (A55 0-3, A76 4-7): keep the emulator off the slow cores. The device's own threads are created
-    // from here and inherit the mask. No-op on same-speed CPUs. JE_NOPIN=1 turns it off (to compare).
-    if (!getenv("JE_NOPIN")) fastcores::pin_this_thread();
+    cpu_set_t background{};
+    cpu_set_t allowed{};
+    const bool haveAffinity = sched_getaffinity(0, sizeof(allowed), &allowed) == 0;
+    // Keep the emulator on fast cores. Leave the other allowed cores
+    // available for the ESP compilers. JE_NOPIN=1 turns off the split.
+    if (!getenv("JE_NOPIN") && fastcores::pin_this_thread()) {
+        cpu_set_t producer{};
+        if (haveAffinity && sched_getaffinity(0, sizeof(producer), &producer) == 0) {
+            background = allowed;
+            for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
+                if (CPU_ISSET(cpu, &producer)) CPU_CLR(cpu, &background);
+        }
+        // The producer refills the ring ahead of ordinary host work.
+        // MPC's audio thread runs at priority 20.
+        sched_param priority{};
+        priority.sched_priority = 8;
+        const int error = pthread_setschedparam(pthread_self(), SCHED_RR, &priority);
+        if (error) xlog("[sched] SCHED_RR unavailable: %s", strerror(error));
+    }
     int nice_val = 0;
     if (const char *e = getenv("JE_NICE")) nice_val = atoi(e);
     if (nice_val) setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), nice_val);
+    return background;
 }
 
 /* ---- banks: the ROM's own (2 x 64 patches, 64 performances on a keyboard ROM) and the files in banks/ */
-void build_banks(Inst *in, const jeLib::Rom &rom) {
+std::vector<jpbank::Bank> build_banks(const jeLib::Rom &rom, const std::string& dir,
+                                     const std::vector<jpbank::BankFile>& files) {
     std::vector<std::vector<jeLib::Rom::Preset>> factory;
-    rom.getPresets(factory);                                     // returns false even on success: check the sizes
+    rom.getPresets(factory);
     std::vector<jpbank::Bank> out;
     int perf_no = 0;
     for (size_t b = 0; b < factory.size(); b++) {
@@ -285,7 +365,7 @@ void build_banks(Inst *in, const jeLib::Rom &rom) {
     }
     std::vector<jpbank::Bank> user;
     int skipped = 0;
-    jpbank::scan_dir(in->dir + "/banks", user, 23, &skipped);
+    jpbank::scan_files(dir, files, user, 23, &skipped);
     for (auto &b : user) {
         for (auto &c : b.name) c = (char)toupper((unsigned char)c);
         if (b.presets.size() > 128) b.presets.resize(128);
@@ -293,8 +373,33 @@ void build_banks(Inst *in, const jeLib::Rom &rom) {
     }
     if (out.size() > 64) out.resize(64);
     xlog("[banks] %zu (ROM %zu, files %zu, skipped %d)", out.size(), factory.size(), user.size(), skipped);
-    std::lock_guard<std::mutex> l(in->sm);
-    in->banks = std::move(out);
+    return out;
+}
+
+std::shared_ptr<const BankCatalog> load_catalog(const std::string& dir, const jeLib::Rom& rom) {
+    static std::mutex mutex;
+    static std::vector<std::weak_ptr<const BankCatalog>> catalogs;
+
+    const baseLib::SHA256 digest(rom.getData());
+    // Serialize catalog construction so simultaneous boots share one parse.
+    std::lock_guard<std::mutex> lock(mutex);
+    std::vector<jpbank::BankFile> files;
+    jpbank::list_files(dir, files);
+    std::erase_if(catalogs, [](const auto& entry) { return entry.expired(); });
+    for (const auto& entry : catalogs) {
+        auto catalog = entry.lock();
+        if (catalog && catalog->dir == dir && catalog->rom == digest && catalog->files == files)
+            return catalog;
+    }
+
+    auto banks = build_banks(rom, dir, files);
+    std::vector<jpbank::BankFile> after;
+    jpbank::list_files(dir, after);
+    auto catalog = std::make_shared<const BankCatalog>(BankCatalog{dir, digest, std::move(files), std::move(banks)});
+    // A copy in progress can be parsed as before, but it must not become a cache hit.
+    if (catalog->files == after)
+        catalogs.push_back(catalog);
+    return catalog;
 }
 
 /* A preset's DT1s re-addressed to the temp performance (gearmulator's Controller::sendSingle): a patch into the edit part(s),
@@ -340,36 +445,35 @@ void write_param(Inst *in, const jp_param_t *q, int value);
 int read_param(Inst *in, const jp_param_t *q, int *value);
 
 void emu_main(Inst *in) {
-    tune_thread("JEhost");
+    const auto background = tune_thread("JEhost");
     in->set_status("Looking for the JP-8000 ROM...");
-    const std::string roms = in->dir + "/roms";
-    static std::mutex rom_lock;                         // synthLib's search-path list is one global set: two instances booting at once raced on it
-    jeLib::Rom rom = [&] {
-        std::lock_guard<std::mutex> l(rom_lock);
-        synthLib::RomLoader::addSearchPath(roms);
-        return jeLib::RomLoader::findROM();
-    }();
-    if (!rom.isValid()) {
+    jeLib::Rom rom = jeLib::RomLoader::findROM(in->dir + "/roms");
+    if (rom.getDeviceType() != jeLib::DeviceType::Keyboard) {
         in->set_status("No JP-8000 ROM in je8086/roms/ (8 OS .mid files)");
         in->failed = true;
+        in->offlineWake.signal();
         return;
     }
     { std::lock_guard<std::mutex> l(in->sm); snprintf(in->rom_name, sizeof in->rom_name, "%s", rom.getName().c_str()); }
     xlog("[emu] ROM %s", rom.getName().c_str());
-    build_banks(in, rom);
-    in->set_status("Booting the JP-8000...");
-
     std::unique_ptr<jeLib::Device> dev;
     std::unique_ptr<synthLib::Plugin> plugin;
     try {
+        auto catalog = load_catalog(in->dir + "/banks", rom);
+        { std::lock_guard<std::mutex> l(in->sm); in->catalog = std::move(catalog); }
+        in->set_status("Booting the JP-8000...");
         synthLib::DeviceCreateParams p;
-        p.romData = rom.getData();
         p.romName = rom.getName();
+        p.romData = std::move(rom).takeData();
         p.hostSamplerate = (float)kRate;
         p.homePath = in->dir;
-        p.dspThreads = (uint32_t)in->threads.load();
         dev.reset(new jeLib::Device(p));
+        dev->getJe8086().forEachEsp([&](auto& asic) { asic.setBackgroundAffinity(background); });
         plugin.reset(new synthLib::Plugin(dev.get(), [](synthLib::Device *d) { return d; }));
+        // The MPC producer already runs ahead. Render the board on that producer
+        // and keep the original resampling mode and buffering.
+        plugin->setLatencyBlocks(0);
+        plugin->setResamplerMode(synthLib::Resampler::Mode::Legacy);
         plugin->setHostSamplerate((float)kRate, 0.0f);
         plugin->setBlockSize(kBlock);
     } catch (const std::exception &e) {
@@ -377,21 +481,17 @@ void emu_main(Inst *in) {
         snprintf(b, sizeof b, "JP-8000 start failed: %.60s", e.what());
         in->set_status(b);
         in->failed = true;
+        in->offlineWake.signal();
         xlog("[emu] %s", b);
         return;
     }
-    xlog("[emu] device created, %d DSP threads", in->threads.load());
+    xlog("[emu] Gearmulator 2.2.28 device created");
 
-    /* Every input and output gets a buffer of its own: synthLib::Plugin gives a missing one a scratch buffer it shares between
-     * inputs and outputs, and the JP-8000 processes its audio input (the external input), so the outputs' leftovers came back
-     * in as an impulse per block. Inputs stay silent. */
+    /* This adapter loads the keyboard ROM, which has no audio inputs. */
     static_assert(kBlock * 2 <= 512, "buffers");
-    std::vector<float> zero(512, 0.0f), spare(512 * 12, 0.0f);
     float outl[512], outr[512];
     synthLib::TAudioInputs inputs = {};
     synthLib::TAudioOutputs outputs = {};
-    for (auto &i : inputs) i = zero.data();
-    for (size_t k = 0; k < outputs.size(); k++) outputs[k] = spare.data() + 512 * k;
     outputs[0] = outl;
     outputs[1] = outr;
     std::vector<synthLib::SMidiEvent> midiOut;
@@ -400,6 +500,44 @@ void emu_main(Inst *in) {
     long last_ticks = 0;
     auto last_t = std::chrono::steady_clock::now();
     uint32_t block_no = 0;
+    jeLib::RenderProfile profile;
+    const bool profiling = std::getenv("JE_PROFILE") && jeLib::RenderProfile::threadCpuNanoseconds() != 0;
+    std::array<std::array<uint64_t, 6>, jeLib::devices::RackAsics::Count> lastAsicCounters{};
+    const auto reportAsics = [&](const char* phase) {
+        size_t index = 0;
+        dev->getJe8086().forEachEsp([&](const auto& asic) {
+            const auto& s = asic.statistics();
+            auto& previous = lastAsicCounters[index];
+            std::fprintf(stderr,
+                "JE_PROFILE_ESP instance=%p phase=%s asic=%zu sampled_ms=%.3f native=%llu interpreted=%llu compile_requests=%llu adopted=%llu failed=%llu shared=%llu\n",
+                static_cast<void*>(in), phase, index, static_cast<double>(profile.asicNanoseconds[index]) / 1e6,
+                static_cast<unsigned long long>(s.native - previous[0]),
+                static_cast<unsigned long long>(s.interpreted - previous[1]),
+                static_cast<unsigned long long>(s.compiles - previous[2]),
+                static_cast<unsigned long long>(s.adopted - previous[3]),
+                static_cast<unsigned long long>(s.failed - previous[4]),
+                static_cast<unsigned long long>(s.shared - previous[5]));
+            previous = {s.native, s.interpreted, s.compiles, s.adopted, s.failed, s.shared};
+            ++index;
+        });
+    };
+    uint64_t pluginNanoseconds = 0;
+    unsigned profileBlocks = 0;
+    const auto reportProfile = [&] {
+        if (!profileBlocks) return;
+        const auto ms = [](uint64_t ns) { return static_cast<double>(ns) / 1e6; };
+        const auto bridge = pluginNanoseconds - std::min(pluginNanoseconds, profile.audioNanoseconds);
+        std::fprintf(stderr,
+            "JE_PROFILE instance=%p blocks=%u step_samples=%llu h8_est_ms=%.3f esp_est_ms=%.3f device_audio_ms=%.3f resampling_and_host_ms=%.3f plugin_ms=%.3f\n",
+            static_cast<void*>(in), profileBlocks, static_cast<unsigned long long>(profile.sampledSteps),
+            ms(profile.h8Nanoseconds * jeLib::RenderProfile::StepSampleInterval),
+            ms(profile.espNanoseconds * jeLib::RenderProfile::StepSampleInterval),
+            ms(profile.audioNanoseconds), ms(bridge), ms(pluginNanoseconds));
+        reportAsics("playback");
+        profile = {};
+        pluginNanoseconds = 0;
+        profileBlocks = 0;
+    };
 
     auto send = [&](const Msg &m) { plugin->addMidiEvent(sysex(m)); };
     auto request_temp = [&] { temp_rx = 0; temp_wait = 0; send(temp_request()); };
@@ -425,9 +563,9 @@ void emu_main(Inst *in) {
                 std::string nm;
                 {
                     std::lock_guard<std::mutex> l(in->sm);
-                    if (c.a >= 0 && c.a < (int)in->banks.size() && c.b >= 0 && c.b < (int)in->banks[c.a].presets.size()) {
-                        sx = preset_dt1s(in->banks[c.a], in->banks[c.a].presets[c.b], c.c);
-                        nm = in->banks[c.a].presets[c.b].name;
+                    if (c.a >= 0 && c.a < (int)in->banks().size() && c.b >= 0 && c.b < (int)in->banks()[c.a].presets.size()) {
+                        sx = preset_dt1s(in->banks()[c.a], in->banks()[c.a].presets[c.b], c.c);
+                        nm = in->banks()[c.a].presets[c.b].name;
                     }
                 }
                 xlog("[sound] load %d/%d \"%s\" part %d (%zu DT1s)", c.a, c.b, nm.c_str(), c.c, sx.size());
@@ -475,7 +613,16 @@ void emu_main(Inst *in) {
             const uint32_t ahead = in->wr.load(std::memory_order_relaxed) - in->rd.load(std::memory_order_relaxed);
             const bool sync = bpm > 0.0 && ppq >= 0.0 && in->ready;
             const double my_ppq = sync ? ppq + ahead * bpm / 60.0 / kRate : 0.0;
-            plugin->process(inputs, outputs, kBlock, sync ? (float)bpm : 0.0f, (float)my_ppq, sync && in->host_playing.load());
+            const auto start = profiling && to_ring ? jeLib::RenderProfile::threadCpuNanoseconds() : 0;
+            plugin->process(inputs, outputs, kBlock, sync ? (float)bpm : 0.0f, my_ppq,
+                            sync && in->host_playing.load(), sync);
+            if (start) {
+                const auto end = jeLib::RenderProfile::threadCpuNanoseconds();
+                if (end >= start) {
+                    pluginNanoseconds += end - start;
+                    ++profileBlocks;
+                }
+            }
         }
         block_no++;
 
@@ -501,6 +648,7 @@ void emu_main(Inst *in) {
             w++;
         }
         in->wr.store(w, std::memory_order_release);
+        in->offlineWake.signal();
     };
 
     /* boot: run until the firmware answers the temp request (the panel is up), then the first sound */
@@ -525,6 +673,7 @@ void emu_main(Inst *in) {
     if ((temp_rx & IMG_ALL) != IMG_ALL) {
         in->set_status("The JP-8000 firmware did not answer");
         in->failed = true;
+        in->offlineWake.signal();
         plugin.reset();
         dev.reset();
         return;
@@ -545,19 +694,44 @@ void emu_main(Inst *in) {
             in->push(std::move(c));
         }
     }
+    if (profiling) {
+        reportAsics("boot");
+        dev->getJe8086().setRenderProfile(&profile);
+    }
     for (int i = 0; i < kTargetFill / kBlock + 2 && !in->stop; i++) produce(true);
     in->ready = true;
+    in->offlineWake.signal();
     in->set_status("Ready - ROM loaded");
     xlog("[emu] ready");
 
     long long rep_ms = mono_ms(); long slow_us = 0; uint32_t rep_drops = in->underruns.load();
+    uint32_t lastRead = in->rd.load(std::memory_order_acquire);
+    long long lastDrainMs = rep_ms;
+    const auto ringFull = [&](uint32_t read, long long now) {
+        const uint32_t fill = in->wr.load(std::memory_order_relaxed) - read;
+        const uint32_t target = now < boost_until ? kBoostFill : kTargetFill;
+        return fill >= target || fill + kBlock > kRingFrames;
+    };
     while (!in->stop) {
-        const uint32_t fill = in->wr.load(std::memory_order_relaxed) - in->rd.load(std::memory_order_acquire);
         static const bool bench = getenv("JE_BENCH") != nullptr;
         if (bench) { in->rd.store(in->wr.load()); }
-        const uint32_t target = mono_ms() < boost_until ? (uint32_t)kBoostFill : (uint32_t)kTargetFill;
-        if (!bench && (fill >= target || fill + kBlock > (uint32_t)kRingFrames)) {
-            std::this_thread::sleep_for(std::chrono::microseconds(500));
+        const uint32_t read = in->rd.load(std::memory_order_acquire);
+        const auto now = mono_ms();
+        if (read != lastRead) {
+            lastRead = read;
+            lastDrainMs = now;
+        }
+        if (!bench && ringFull(read, now)) {
+            // Waking a real-time producer from every callback can preempt the
+            // host. Keep refill polling while the host is consuming audio.
+            if (now - lastDrainMs < kParkAfterMs) {
+                std::this_thread::sleep_for(std::chrono::microseconds(500));
+                continue;
+            }
+            in->producerWake.arm();
+            if (!in->stop && in->rd.load(std::memory_order_acquire) == read)
+                in->producerWake.wait();
+            in->producerWake.disarm();
             continue;
         }
         const auto c0 = std::chrono::steady_clock::now();
@@ -571,6 +745,7 @@ void emu_main(Inst *in) {
                 fprintf(stderr, "JE-8086: dropouts %u (+%u), ring min %u, host burst %u, slowest chunk %ld us, emu cpu %d%%\n",
                         d, d - rep_drops, rmin == 0xffffffffu ? 0 : rmin, bmax, slow_us, in->emu_cpu.load());
             rep_drops = d; slow_us = 0; rep_ms = mono_ms();
+            reportProfile();
         }
         if ((block_no % 690) == 0) {
             const auto now = std::chrono::steady_clock::now();
@@ -582,6 +757,8 @@ void emu_main(Inst *in) {
             last_t = now;
         }
     }
+    reportProfile();
+    dev->getJe8086().setRenderProfile(nullptr);
     xlog("[emu] stopping");
     plugin.reset();
     dev.reset();
@@ -607,27 +784,27 @@ int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 void fav_load(Inst *in);
 
 void *eng_create(const char *dir) {
-    if (!g_log) g_log = fopen(getenv("JE_LOG") ? getenv("JE_LOG") : "/tmp/je8086.log", "a");
-    Inst *in = new Inst();
+    auto in = std::make_unique<Inst>();
     in->dir = dir ? dir : "";
-    if (const char *t = getenv("JE_DSP_THREADS")) in->threads = clampi(atoi(t), 1, 4);
-    fav_load(in);
-    in->th = std::thread(emu_main, in);
-    return in;
+    fav_load(in.get());
+    in->th = std::thread(emu_main, in.get());
+    return in.release();
 }
 
 void eng_destroy(void *p) {
     Inst *in = (Inst *)p;
     if (!in) return;
     in->stop = true;
+    in->producerWake.signal();
+    in->offlineWake.signal();
     if (in->th.joinable()) in->th.join();
     delete in;
 }
 
-int bank_count(Inst *in) { std::lock_guard<std::mutex> l(in->sm); return (int)in->banks.size(); }
+int bank_count(Inst *in) { std::lock_guard<std::mutex> l(in->sm); return (int)in->banks().size(); }
 int preset_count(Inst *in, int b) {
     std::lock_guard<std::mutex> l(in->sm);
-    return b >= 0 && b < (int)in->banks.size() ? (int)in->banks[b].presets.size() : 0;
+    return b >= 0 && b < (int)in->banks().size() ? (int)in->banks()[b].presets.size() : 0;
 }
 
 void select_sound(Inst *in, int bank, int prog) {
@@ -652,9 +829,21 @@ void eng_midi(void *p, const uint8_t *msg, int len) {
     Inst *in = (Inst *)p;
     if (!in || len < 1 || len > 3 || msg[0] < 0x80 || msg[0] >= 0xf0) return;
     const uint8_t st = msg[0] & 0xf0;
-    if (st == 0xc0 && len >= 2) { select_sound(in, in->bank, msg[1]); return; }
-    if (st == 0xb0 && len >= 3 && (msg[1] == 0 || msg[1] == 32)) {     // bank select: takes effect with the next program change
-        if (msg[1] == 0 && msg[2] < bank_count(in)) in->bank = msg[2];
+    if (st == 0xc0 && len >= 2) {
+        const int pending = in->next_midi_bank.load();
+        const int bank = pending >= 0 ? pending : in->bank.load();
+        if (msg[1] < preset_count(in, bank)) {
+            if (pending >= 0) {
+                int expected = pending;
+                in->next_midi_bank.compare_exchange_strong(expected, -1);
+            }
+            in->bank_page = bank / JE_BANK_TILES;
+            select_sound(in, bank, msg[1]);
+        }
+        return;
+    }
+    if (st == 0xb0 && len >= 3 && (msg[1] == 0 || msg[1] == 32)) {
+        if (msg[1] == 0 && msg[2] < bank_count(in)) in->next_midi_bank = msg[2];
         return;
     }
     Cmd c;
@@ -715,36 +904,59 @@ int read_param(Inst *in, const jp_param_t *q, int *value) {
 
 /* ---- favourites: "JEFAV1\n\0", then records of 24 name bytes + the 528-byte temp performance */
 constexpr int kFavSlots = 64;
-const char kFavMagic[8] = {'J', 'E', 'F', 'A', 'V', '1', '\n', 0};
+const char kFavMagic[8] = {'J', 'E', 'F', 'A', 'V', '2', '\n', 0};
+// Version 1 records were contiguous. Version 2 keeps the record index and uses an empty name for a vacant slot.
+int fav_first_free(const Inst *in) {
+    for (int i = 0; i < kFavSlots; ++i) if (!in->fav_name[i][0]) return i;
+    return kFavSlots;
+}
+bool fav_used(const Inst *in, int i) {
+    return i >= 0 && i < kFavSlots && in->fav_name[i][0];
+}
+
 std::string fav_path(Inst *in) { return in->dir + "/favourites.dat"; }
 
 void fav_load(Inst *in) {
     std::lock_guard<std::mutex> l(in->fm);
-    in->fav_count = 0;
     FILE *f = fopen(fav_path(in).c_str(), "rb");
     if (!f) return;
     char magic[8];
-    if (fread(magic, 1, 8, f) == 8 && !memcmp(magic, kFavMagic, 8))
-        while (in->fav_count < kFavSlots && fread(in->fav_name[in->fav_count], 1, 24, f) == 24 &&
-               fread(&in->fav_img[in->fav_count], 1, sizeof(Image), f) == sizeof(Image)) {
-            in->fav_name[in->fav_count][23] = 0;
-            in->fav_count++;
+    if (fread(magic, 1, sizeof magic, f) == sizeof magic) {
+        const bool legacy = magic[5] == '1';
+        if (legacy) magic[5] = '2';
+        if (!memcmp(magic, kFavMagic, sizeof magic)) {
+            for (int i = 0; i < kFavSlots; ++i) {
+                char name[24];
+                if (fread(name, 1, sizeof name, f) != sizeof name ||
+                    fread(&in->fav_img[i], 1, sizeof(Image), f) != sizeof(Image)) break;
+                name[23] = 0;
+                if (!name[0] && legacy) snprintf(name, sizeof name, "Favourite %d", i + 1);
+                if (!name[0]) continue;
+                memcpy(in->fav_name[i], name, sizeof name);
+                ++in->fav_count;
+            }
         }
+    }
     fclose(f);
-    in->fav_gen++;
-    xlog("[fav] %d loaded", in->fav_count);
+    ++in->fav_gen;
 }
 
 bool fav_write(Inst *in) {            // under fm
     const std::string path = fav_path(in), tmp = path + ".tmp";
     FILE *f = fopen(tmp.c_str(), "wb");
     if (!f) return false;
-    bool ok = fwrite(kFavMagic, 1, 8, f) == 8;
-    for (int i = 0; ok && i < in->fav_count; i++)
-        ok = fwrite(in->fav_name[i], 1, 24, f) == 24 && fwrite(&in->fav_img[i], 1, sizeof(Image), f) == sizeof(Image);
+    bool ok = fwrite(kFavMagic, 1, sizeof kFavMagic, f) == sizeof kFavMagic;
+    int end = kFavSlots;
+    while (end > 0 && !fav_used(in, end - 1)) --end;
+    const unsigned char empty[sizeof(Image)] = {};
+    for (int i = 0; ok && i < end; ++i) {
+        const void *data = fav_used(in, i) ? static_cast<const void *>(&in->fav_img[i]) : empty;
+        ok = fwrite(in->fav_name[i], 1, 24, f) == 24 && fwrite(data, 1, sizeof(Image), f) == sizeof(Image);
+    }
     ok = (fclose(f) == 0) && ok;
-    in->fav_gen++;
-    return ok && rename(tmp.c_str(), path.c_str()) == 0;
+    if (!ok || rename(tmp.c_str(), path.c_str()) != 0) return false;
+    ++in->fav_gen;
+    return true;
 }
 
 /* the live sound, knob changes included, and its default name: a performance by its bank name, a patch by its own name */
@@ -753,34 +965,41 @@ bool fav_take(Inst *in, Image &im, std::string &nm) {
     if ((in->img_valid & IMG_ALL) != IMG_ALL) return false;
     im = in->img;
     const int b = in->bank, p = in->preset;
-    const bool perf = b < (int)in->banks.size() && in->banks[b].is_perf;
-    nm = perf && p < (int)in->banks[b].presets.size() ? in->banks[b].presets[p].name : in->cur_name;
+    const bool perf = b < (int)in->banks().size() && in->banks()[b].is_perf;
+    nm = perf && p < (int)in->banks()[b].presets.size() ? in->banks()[b].presets[p].name : in->cur_name;
     return true;
 }
 
-/* store under a name; a sound already stored only takes the new name when rename is set */
-void fav_store(Inst *in, const Image &im, const std::string &nm, bool rename) {
-    std::lock_guard<std::mutex> l(in->fm);
-    char name[24];
-    snprintf(name, sizeof name, "%s", nm.empty() ? "Favourite" : nm.c_str());
-    for (int i = 0; i < in->fav_count; i++)
-        if (!memcmp(&in->fav_img[i], &im, sizeof im)) {         // already there
-            if (rename) { memcpy(in->fav_name[i], name, 24); fav_write(in); in->fav_current = i; in->fav_stamp = in->load_gen; }
-            return;
-        }
-    if (in->fav_count >= kFavSlots) return;
-    const int i = in->fav_count;
-    memcpy(in->fav_name[i], name, 24);
-    in->fav_img[i] = im;
-    in->fav_count++;
-    if (!fav_write(in)) in->fav_count--;
-    else { in->fav_current = i; in->fav_stamp = in->load_gen; xlog("[fav] saved %d \"%s\"", i + 1, in->fav_name[i]); }
+void fav_store(Inst *in, const Image &data, const char *name, bool rename_existing) {
+    // Caller holds fm. Keep a recalled legacy duplicate in its original slot.
+    const auto matches = [&](int i) { return fav_used(in, i) && (memcmp(&in->fav_img[i], &data, sizeof data) == 0); };
+    int slot = in->fav_stamp == in->load_gen && matches(in->fav_current) ? in->fav_current : -1;
+    for (int i = 0; slot < 0 && i < kFavSlots; ++i) if (matches(i)) slot = i;
+    const bool adding = slot < 0;
+    if (!adding && !rename_existing) return;
+    if (adding) slot = fav_first_free(in);
+    if (slot == kFavSlots) return;
+
+    char previous[24];
+    memcpy(previous, in->fav_name[slot], sizeof previous);
+    memset(in->fav_name[slot], 0, sizeof previous);
+    snprintf(in->fav_name[slot], sizeof previous, "%s", name && *name ? name : "Favourite");
+    if (adding) in->fav_img[slot] = data;
+    if (!fav_write(in)) {
+        memcpy(in->fav_name[slot], previous, sizeof previous);
+        return;
+    }
+    if (adding) ++in->fav_count;
+    in->fav_current = slot;
+    in->fav_stamp = in->load_gen;
 }
 
 void fav_save(Inst *in) {
     Image im;
     std::string nm;
-    if (fav_take(in, im, nm)) fav_store(in, im, nm, false);
+    if (!fav_take(in, im, nm)) return;
+    std::lock_guard<std::mutex> l(in->fm);
+    fav_store(in, im, nm.c_str(), false);
 }
 
 /* the native front end's naming keyboard: +FAV takes the sound as it is now ("fav_begin"), SAVE stores it under the typed name */
@@ -801,23 +1020,30 @@ void fav_save_as(Inst *in, const char *name) {
         im = in->fav_pending;
         in->fav_has_pending = false;
     }
-    fav_store(in, im, name ? name : "", true);
+    std::lock_guard<std::mutex> l(in->fm);
+    fav_store(in, im, name, true);
 }
 
-void fav_delete(Inst *in) {           // only the favourite that is the current sound
+void fav_delete(Inst *in) {
     std::lock_guard<std::mutex> l(in->fm);
-    const int d = in->fav_current;
-    if (d < 0 || d >= in->fav_count || in->fav_stamp != in->load_gen) return;
-    for (int i = d; i + 1 < in->fav_count; i++) { memcpy(in->fav_name[i], in->fav_name[i + 1], 24); in->fav_img[i] = in->fav_img[i + 1]; }
-    in->fav_count--;
-    fav_write(in);
+    const int slot = in->fav_current;
+    if (!fav_used(in, slot) || in->fav_stamp != in->load_gen) return;
+    char previous[24];
+    memcpy(previous, in->fav_name[slot], sizeof previous);
+    memset(in->fav_name[slot], 0, sizeof previous);
+    if (!fav_write(in)) {
+        memcpy(in->fav_name[slot], previous, sizeof previous);
+        return;
+    }
+    --in->fav_count;
     in->fav_current = -1;
 }
 
-void fav_pick(Inst *in, int idx) {
+void fav_pick(Inst *in, int idx, bool occupiedOnly = false) {
     std::lock_guard<std::mutex> l(in->fm);
     if (idx < 0 || idx >= kFavSlots) return;
-    if (idx < in->fav_count) {
+    if (occupiedOnly && !fav_used(in, idx)) return;
+    if (fav_used(in, idx)) {
         { std::lock_guard<std::mutex> l2(in->sm); in->img = in->fav_img[idx]; in->cur_name = in->fav_name[idx]; }
         Cmd c;
         c.type = C_LOADIMG;
@@ -831,6 +1057,7 @@ void fav_pick(Inst *in, int idx) {
 }
 
 void restore_state(Inst *in, const char *s) {
+    in->next_midi_bank = -1;
     auto num = [&](const char *k, int def) {
         const char *q = strstr(s, k);
         return q ? atoi(q + strlen(k)) : def;
@@ -906,6 +1133,7 @@ void eng_set(void *p, const char *key, const char *val) {
     if (!strcmp(key, "fav_begin")) { fav_begin(in); return; }
     if (!strcmp(key, "fav_save_as")) { fav_save_as(in, val); in->bump(); return; }
     if (!strcmp(key, "favourite")) { fav_pick(in, atoi(val)); return; }
+    if (!strcmp(key, "pad_favourite")) { fav_pick(in, atoi(val), true); return; }
     if (!strcmp(key, "random_patch")) {   // a random patch or performance from every loaded bank, never the current one
         if (!press) return;
         const int nb = bank_count(in);
@@ -921,7 +1149,19 @@ void eng_set(void *p, const char *key, const char *val) {
         return;
     }
     if (!strcmp(key, "init_sound")) { if (press) init_sound(in); return; }
-    if (!strcmp(key, "init_patch")) { if (press) select_sound(in, in->bank, in->preset); return; }      // reload the stored preset
+    if (!strcmp(key, "init_patch")) {
+        if (press) {
+            int favourite = -1;
+            {
+                std::lock_guard<std::mutex> l(in->fm);
+                if (in->fav_stamp == in->load_gen && fav_used(in, in->fav_current))
+                    favourite = in->fav_current;
+            }
+            if (favourite >= 0) fav_pick(in, favourite);
+            else select_sound(in, in->bank, in->preset);
+        }
+        return;
+    }
     if (!strcmp(key, "gain")) { in->gain = clampi(atoi(val), 10, 400); return; }
     if (!strcmp(key, "edit_part")) {
         static const char *const parts[] = {"UPPER", "LOWER", "BOTH"};
@@ -980,15 +1220,15 @@ int eng_get(void *p, const char *key, char *buf, int n) {
         const int b = in->bank_page * JE_BANK_TILES + k - 1;
         if (on) return put(buf, n, "%d", b == in->bank ? 1 : 0);
         std::lock_guard<std::mutex> l(in->sm);
-        return put(buf, n, "%s", b < (int)in->banks.size() ? in->banks[b].name.c_str() : "");
+        return put(buf, n, "%s", b < (int)in->banks().size() ? in->banks()[b].name.c_str() : "");
     }
     if ((k = slot_key(key, "patch_slot_", JE_PATCH_TILES, &on))) {
         const int idx = in->page * JE_PATCH_TILES + k - 1;
         if (on) return put(buf, n, "%d", idx == in->preset ? 1 : 0);
         std::lock_guard<std::mutex> l(in->sm);
         const int b = in->bank;
-        if (b >= (int)in->banks.size() || idx >= (int)in->banks[b].presets.size()) return put(buf, n, "%s", "");
-        return put(buf, n, "%03d %s", idx + 1, in->banks[b].presets[idx].name.c_str());
+        if (b >= (int)in->banks().size() || idx >= (int)in->banks()[b].presets.size()) return put(buf, n, "%s", "");
+        return put(buf, n, "%03d %s", idx + 1, in->banks()[b].presets[idx].name.c_str());
     }
     if (!strcmp(key, "patch_page_text")) return put(buf, n, "PAGE %d / %d", in->page + 1, std::max(1, (preset_count(in, in->bank) + JE_PATCH_TILES - 1) / JE_PATCH_TILES));
     if (!strcmp(key, "bank_page_text")) return put(buf, n, "%d / %d", in->bank_page + 1, std::max(1, (bank_count(in) + JE_BANK_TILES - 1) / JE_BANK_TILES));
@@ -997,14 +1237,14 @@ int eng_get(void *p, const char *key, char *buf, int n) {
     if (!strcmp(key, "bank_name")) {
         std::lock_guard<std::mutex> l(in->sm);
         const int b = in->bank;
-        return put(buf, n, "%s", b < (int)in->banks.size() ? in->banks[b].name.c_str() : "-");
+        return put(buf, n, "%s", b < (int)in->banks().size() ? in->banks()[b].name.c_str() : "-");
     }
     if (!strcmp(key, "preset_name")) {
         std::lock_guard<std::mutex> l(in->sm);
         const int b = in->bank, pr = in->preset;
-        const bool perf = b < (int)in->banks.size() && in->banks[b].is_perf;
+        const bool perf = b < (int)in->banks().size() && in->banks()[b].is_perf;
         const char *nm = (!perf && !in->cur_name.empty()) ? in->cur_name.c_str()
-                       : (b < (int)in->banks.size() && pr < (int)in->banks[b].presets.size() ? in->banks[b].presets[pr].name.c_str() : "");
+                       : (b < (int)in->banks().size() && pr < (int)in->banks()[b].presets.size() ? in->banks()[b].presets[pr].name.c_str() : "");
         return put(buf, n, "%03d %s", pr + 1, nm);
     }
     if (!strcmp(key, "rom_name")) { std::lock_guard<std::mutex> l(in->sm); return put(buf, n, "%s", in->rom_name[0] ? in->rom_name : "-"); }
@@ -1024,19 +1264,19 @@ int eng_get(void *p, const char *key, char *buf, int n) {
     if (!strcmp(key, "favourite")) {      // the picked favourite while it is the sound, else the first empty slot (so picking 1 is never "already current")
         std::lock_guard<std::mutex> l(in->fm);
         const bool cur = in->fav_current >= 0 && in->fav_stamp == in->load_gen;
-        return put(buf, n, "%d", cur ? in->fav_current : std::min(in->fav_count, kFavSlots - 1));
+        return put(buf, n, "%d", cur ? in->fav_current : std::min(fav_first_free(in), kFavSlots - 1));
     }
     if (!strncmp(key, "favourite:", 10)) {
         in->fav_list_ms = mono_ms();
         std::lock_guard<std::mutex> l(in->fm);
         const int i = atoi(key + 10);
-        return put(buf, n, "%s", i >= 0 && i < in->fav_count ? in->fav_name[i] : "-");
+        return put(buf, n, "%s", fav_used(in, i) ? in->fav_name[i] : "-");
     }
     if (!strcmp(key, "fav_gen")) return put(buf, n, "%u", in->fav_gen.load());
     if (!strncmp(key, "fav_name:", 9)) {  // as favourite:<n>, without holding the stats readout (that is for the MPC's own PRESET-menu reads)
         std::lock_guard<std::mutex> l(in->fm);
         const int i = atoi(key + 9);
-        return put(buf, n, "%s", i >= 0 && i < in->fav_count ? in->fav_name[i] : "-");
+        return put(buf, n, "%s", fav_used(in, i) ? in->fav_name[i] : "-");
     }
     if (!strcmp(key, "fav_pending_name")) { std::lock_guard<std::mutex> l(in->fm); return put(buf, n, "%s", in->fav_has_pending ? in->fav_pending_name.c_str() : ""); }
     if (!strcmp(key, "fav_text")) { std::lock_guard<std::mutex> l(in->fm); return put(buf, n, "FAVOURITES %d / %d", in->fav_count, kFavSlots); }
@@ -1080,6 +1320,7 @@ void eng_render(void *p, int16_t *out, int frames) {
         out[i * 2 + 1] = in->ring[(r & (kRingFrames - 1)) * 2 + 1];
     }
     in->rd.store(r, std::memory_order_release);
+    if (got) in->producerWake.signal();
     if (got < frames) {
         memset(out + got * 2, 0, (size_t)(frames - got) * 4);
         in->underruns.fetch_add(1, std::memory_order_relaxed);
@@ -1100,3 +1341,26 @@ const mpc_engine_t engine = {eng_create, eng_destroy, eng_midi, eng_set, eng_get
 }  // namespace
 
 extern "C" const mpc_engine_t *mpc_engine(void) { return &engine; }
+
+void je_render_offline(void *p, int16_t *out, int frames) {
+    auto *in = static_cast<Inst*>(p);
+    const uint32_t read = in->rd.load(std::memory_order_relaxed);
+    const auto canRender = [in, read, frames] {
+        return in->failed.load() || in->stop.load() ||
+            (in->ready.load(std::memory_order_acquire) &&
+             in->wr.load(std::memory_order_acquire) - read >= static_cast<uint32_t>(frames + kOfflineReserve));
+    };
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() +
+        (in->ready.load() ? std::chrono::milliseconds(250) : std::chrono::milliseconds(3000));
+    while (!canRender()) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - Clock::now()).count();
+        if (remaining <= 0) break;
+        const timespec timeout{static_cast<time_t>(remaining / 1000000000),
+                               static_cast<long>(remaining % 1000000000)};
+        in->offlineWake.arm();
+        if (!canRender()) in->offlineWake.wait(&timeout);
+        in->offlineWake.disarm();
+    }
+    eng_render(in, out, frames);
+}

@@ -19,6 +19,7 @@ cat > "$OUT/plugin.json" <<JSON
   "name": "JE-8086",
   "manufacturer": "sd88me",
   "version": "$VER",
+  "format": "vst2",
   "kind": "instrument",
   "uid": "JE86",
   "category": "Synth",

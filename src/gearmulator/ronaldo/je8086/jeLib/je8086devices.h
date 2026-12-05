@@ -1,9 +1,19 @@
 #pragma once
 
-#include <functional>
-#include <h8s/h8s.hpp>
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <tuple>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
-#include "esp/esp.hpp"
+#include "common/device.hpp"
+#include "common/sched.hpp"
+#include "cpu/h8300h/adc.hpp"
+#include "cpu/h8300h/machine.hpp"
+
+#include "custom_chips/esp/esp.h"
 
 namespace jeLib
 {
@@ -57,6 +67,7 @@ namespace jeLib
 			kSwitch_DepthSelect
 		};
 
+		// A/D channel = [3: AN line][3: port 6 mux select]; VR n is channel 15 + n
 		enum FaderType : uint8_t
 		{
 			kFader_PitchBend = 0,
@@ -108,464 +119,245 @@ namespace jeLib
 			kFader_PitchEnvD
 		};
 
-		/* Stage-scoped state. thread_local, not plain global: with fork every stage
-		 * got a private copy of the whole emulator for free, but a THREADED
-		 * pipeline runs all stages in one address space and each needs its own
-		 * bounds and handoff callbacks. Fork is unaffected -- the child continues
-		 * on the thread that inherited these values.
-		 *
-		 * Fork-parallel mode (stage-local, no race).
-		 * 0 = all ASICs (default), 1 = parent: H8S + ASICs [0, split),
-		 * 2 = child: ASICs [split, 4). */
-		inline thread_local int g_je_parallel_mode = 0;
-		/* First ASIC owned by the child. 2 (ASIC0+1 | ASIC2+3) is the historical split;
-		 * 1 (ASIC0 | ASIC1+2+3) balances the halves — the H8S is the parent's real cost.
-		 * Must be set before the fork; only 1 and 2 are supported (the 2->3 handoff
-		 * carries 10 words, more than the ring payload). */
-		inline int g_je_split_asic = 2;
-		/* Pipeline stage owned by THIS process: ASICs [lo, hi). The parent is
-		 * [0, g_je_split_asic); a child stage may be any contiguous run above it,
-		 * so a 3-stage {0}/{1}/{2,3} pipeline is the 2-stage code with different
-		 * bounds. Process-local after fork. */
-		inline thread_local int g_je_stage_lo = 0;
-		inline thread_local int g_je_stage_hi = 4;
-		/* Words handed from ASIC n to ASIC n+1 at GRAM 0x80.. (dest 0..), per boundary.
-		 * The 2->3 boundary also carries 0xa0/0xa2 -> 0x20/0x22, packed as words 8, 9
-		 * of the handoff payload (JE_HANDOFF_MAX). */
-		inline constexpr int g_je_handoff_words[3] = {3, 6, 8};
-		inline constexpr int JE_HANDOFF_MAX = 10;
-		/* Mode 1: called per sample with ASIC(split-1)'s handoff values
-		 * (g_je_handoff_words[split-1] of them). */
-		/* Audio out for the stage that owns ASIC3. postSample is a MultiAsic
-		 * MEMBER, so with fork each stage had its own; threads share one object
-		 * and the last stage's audio push would also be invoked by stage 0's
-		 * dummy call below. Stage-scoped hook instead: set it and the owning
-		 * stage uses it, leave it unset and postSample behaves as before. */
-		inline thread_local std::function<void(int32_t, int32_t)> g_je_stage_audio_out;
-		/* Mode 1 hands Device::process() a silent sample per rendered sample so it
-		 * keeps its expected count while the real audio is produced elsewhere --
-		 * correct when "elsewhere" is another PROCESS. When the stages are threads
-		 * the parent drains their audio into that same buffer itself, so the dummy
-		 * would interleave a zero with every real sample. Cleared by JePipeline. */
-		inline thread_local bool g_je_parent_dummy_audio = true;
-		inline thread_local std::function<void(const int32_t*)> g_je_gram_produce;
-		/* Mode 2: called per sample to receive those values.
-		 * Returns false if shutdown requested. */
-		inline thread_local std::function<bool(int32_t*)> g_je_gram_consume;
-		/* Mode 1: called when H8S writes to a child-owned ASIC's registers (PRAM
-		 * programming). Forwards the write to the child so it sees patch changes. */
-		inline thread_local std::function<void(int asic, uint32_t addr, uint8_t val)> g_je_uc_write_forward;
-
-		/* Diagnostic: fires on EVERY H8S→ASIC write, all 4 ASICs, regardless
-		 * of parallel mode. Used by spike_protocol to characterize the
-		 * H8S↔ESP boundary for native-DSP feasibility analysis. */
-		inline std::function<void(int asic, uint32_t addr, uint8_t val)> g_je_uc_write_capture;
-		/* Diagnostic: fires wherever real audio leaves ASIC3, in EVERY mode --
-		 * serial, fork parent+child and threaded stage. One tap point makes
-		 * serial and pipeline output directly comparable; without it the serial
-		 * bench dumps Device floats and the pipeline dumps raw GRAM ints, which
-		 * cannot be hashed against each other. Only the ASIC3 owner calls it. */
-		inline std::function<void(int32_t, int32_t)> g_je_audio_tap;
-
-		/* Diagnostic: fires on every H8S<-ASIC readback register read. */
-		inline std::function<void(int asic, uint32_t addr, uint8_t value)> g_je_uc_read_capture;
-
-		class MultiAsic : public H8SDevice
+		// Words copied from one ESP's output GRAM (0x80 + k) into the next one's input GRAM (k) after every frame.
+		struct GramRoute
 		{
-		public:
-			void setPostSample(const std::function<void(int32_t, int32_t)>& _postSample) { postSample = _postSample; }
-			/* Real audio out: tap first, then the normal sink. */
-			void emitAudio(int32_t _l, int32_t _r) {
-				if (g_je_audio_tap) g_je_audio_tap(_l, _r);
-				postSample(_l, _r);
-			}
-
-			/* Apply a forwarded uC write to a child-owned ASIC (child process) */
-			void applyUcWrite(int asic, uint32_t addr, uint8_t val) {
-				if (asic < g_je_stage_lo || asic >= g_je_stage_hi) return;
-				forAsic(asic, [&](auto& a) { a.writeuC(addr, val); });
-			}
-
-			/* Readback register forwarding for fork-parallel mode.
-			 * Child exports its ASICs' readback regs so the parent's H8S
-			 * sees current values instead of stale snapshot copies.
-			 * 4 bytes per ASIC. */
-			void getReadback(int asic, uint8_t *out) const {
-				forAsic(asic, [&](auto& a) { a.getReadbackRegs(out); });
-			}
-			void setReadback(int asic, const uint8_t *in) {
-				forAsic(asic, [&](auto& a) { a.setReadbackRegs(in); });
-			}
-			void getAsic23Readback(uint8_t *a2, uint8_t *a3) const { getReadback(2, a2); getReadback(3, a3); }
-			void setAsic23Readback(const uint8_t *a2, const uint8_t *a3) { setReadback(2, a2); setReadback(3, a3); }
-
-			/* Boundary from -> from+1 (from = 0, 1, 2), same reads/writes as the serial path. */
-			void handoff(int from) {
-				const int n = g_je_handoff_words[from];
-				forAsic(from, [&](auto& src) {
-					forAsic(from + 1, [&](auto& dst) {
-						for (int k = 0; k < n; k++) dst.writeGRAM(src.readGRAM(0x80 + k * 2), k * 2);
-						if (from == 2) {
-							dst.writeGRAM(src.readGRAM(0xa0), 0x20);
-							dst.writeGRAM(src.readGRAM(0xa2), 0x22);
-						}
-					});
-				});
-			}
-			void readHandoff(int from, int32_t *gram) {
-				forAsic(from, [&](auto& src) {
-					for (int k = 0; k < g_je_handoff_words[from]; k++) gram[k] = src.readGRAM(0x80 + k * 2);
-					if (from == 2) { gram[8] = src.readGRAM(0xa0); gram[9] = src.readGRAM(0xa2); }
-				});
-			}
-			void writeHandoff(int to, const int32_t *gram) {
-				forAsic(to, [&](auto& dst) {
-					for (int k = 0; k < g_je_handoff_words[to - 1]; k++) dst.writeGRAM(gram[k], k * 2);
-					if (to == 3) { dst.writeGRAM(gram[8], 0x20); dst.writeGRAM(gram[9], 0x22); }
-				});
-			}
-			void runAsics(int first, int last) {
-				for (int i = first; i < last; i++) forAsic(i, [](auto& a) { a.opt.genProgramIfDirty(); });
-				for (int i = first; i < last; i++) forAsic(i, [](auto& a) { a.opt.callOptimized(&a); });
-			}
-			void syncAsics(int first, int last) {
-				for (int i = first; i < last; i++) forAsic(i, [](auto& a) { a.sync_cores(); });
-			}
-
-			/* Process a single ASIC2+3 sample driven by external GRAM data.
-			 * Called directly by fork child — no H8S needed.
-			 *
-			 * Ordering matches serial mode (mode 0):
-			 *   1. Run ASICs with GRAM from PREVIOUS handoff
-			 *   2. postSample (read audio output)
-			 *   3. Consume new GRAM from ring → write to ASIC2
-			 *   4. ASIC2→ASIC3 handoff
-			 *   5. sync_cores
-			 * This ensures ASIC2 always processes one-sample-old GRAM,
-			 * exactly like the serial path where handoff follows the run. */
-			bool processSampleAsic23() { return processSampleChild(); }
-			bool processSampleChild() {
-				const int lo = g_je_stage_lo, hi = g_je_stage_hi;
-				// 1. Run this stage's ASICs with existing GRAM (from previous iteration or snapshot)
-				runAsics(lo, hi);
-
-				// 2. Output: audio if this stage holds ASIC3, else the handoff to the
-				//    next stage — read PRE-sync, same point as the parent's produce.
-				if (hi == 4) {
-					const int32_t l = asic3.readGRAM(0xe8), r = asic3.readGRAM(0xec);
-					if (g_je_audio_tap) g_je_audio_tap(l, r);
-					if (g_je_stage_audio_out) g_je_stage_audio_out(l, r);
-					else postSample(l, r);
-				} else if (g_je_gram_produce) {
-					int32_t gram[JE_HANDOFF_MAX];
-					readHandoff(hi - 1, gram);
-					g_je_gram_produce(gram);
-				}
-
-				// 3. Consume new GRAM from the previous stage (the lo-1 -> lo handoff)
-				if (g_je_gram_consume) {
-					int32_t gram[JE_HANDOFF_MAX];
-					if (!g_je_gram_consume(gram)) return false;
-					writeHandoff(lo, gram);
-				}
-
-				// 4. Remaining handoffs inside this stage (for next sample)
-				for (int b = lo; b < hi - 1; b++) handoff(b);
-
-				// 5. sync_cores
-				syncAsics(lo, hi);
-				return true;
-			}
-
-			bool saveState(FILE *f) const {
-			if (!asic0.saveState(f)) return false;
-			if (!asic1.saveState(f)) return false;
-			if (!asic2.saveState(f)) return false;
-			if (!asic3.saveState(f)) return false;
-			fwrite(&lastCycles, sizeof(lastCycles), 1, f);
-			fwrite(&cyclesResidual, sizeof(cyclesResidual), 1, f);
-			fwrite(&cycles_this_sample, sizeof(cycles_this_sample), 1, f);
-			return true;
-		}
-		bool loadState(FILE *f) {
-			if (!asic0.loadState(f)) return false;
-			if (!asic1.loadState(f)) return false;
-			if (!asic2.loadState(f)) return false;
-			if (!asic3.loadState(f)) return false;
-			fread(&lastCycles, sizeof(lastCycles), 1, f);
-			fread(&cyclesResidual, sizeof(cyclesResidual), 1, f);
-			fread(&cycles_this_sample, sizeof(cycles_this_sample), 1, f);
-			return true;
-		}
-
-		void dump() {
-				asic0.dump("dumps/asic0.bin", "dumps/asic0.txt");
-				asic1.dump("dumps/asic1.bin", "dumps/asic1.txt");
-				asic2.dump("dumps/asic2.bin", "dumps/asic2.txt");
-				asic3.dump("dumps/asic3.bin", "dumps/asic3.txt");
-			}
-
-			uint8_t read(uint32_t _address) override
-			{
-				const int asic = (_address >> 14) & 3; _address &= 0x3fff;
-				uint8_t v = 0;
-				forAsic(asic, [&](auto& a) { v = a.readuC(_address); });
-				if (g_je_uc_read_capture) g_je_uc_read_capture(asic, _address, v);
-				return v;
-			}
-
-			void write(uint32_t _address, uint8_t _value) override
-			{
-				const int asic = (_address >> 14) & 3; _address &= 0x3fff;
-				if (g_je_uc_write_capture)
-					g_je_uc_write_capture(asic, _address, _value);
-				// In parallel mode the parent owns [0, split) only; a write to a
-				// child-owned ASIC is forwarded, not applied to the parent's stale copy.
-				if (g_je_parallel_mode == 1 && asic >= g_je_split_asic) {
-					if (g_je_uc_write_forward) g_je_uc_write_forward(asic, _address, _value);
-					return;
-				}
-				forAsic(asic, [&](auto& a) { a.writeuC(_address, _value); });
-			}
-			
-			void runForCycles(uint64_t cycles) {
-				uint64_t diff = cycles + cyclesResidual - lastCycles;
-				lastCycles = cycles;
-
-				/* Called once per H8S instruction; a sample boundary is crossed on
-				 * one call in ~40, so skip the div/mod (and the loop) otherwise. */
-				if (diff < (768/2)) { cyclesResidual = diff; return; }
-				uint64_t samples = diff / (768/2);
-				cyclesResidual = diff % (768/2);
-
-				for (int i = 0; i < samples; i++) {
-					const int mode = g_je_parallel_mode;
-
-					if (mode == 0) {
-						// Original serial path — preserved exactly.
-						// All 4 ASICs run with GRAM from previous sample,
-						// then GRAM handoff writes values for next sample.
-						asic0.opt.genProgramIfDirty();
-						asic1.opt.genProgramIfDirty();
-						asic2.opt.genProgramIfDirty();
-						asic3.opt.genProgramIfDirty();
-
-						asic0.opt.callOptimized(&asic0);
-						asic1.opt.callOptimized(&asic1);
-						asic2.opt.callOptimized(&asic2);
-						asic3.opt.callOptimized(&asic3);
-
-						emitAudio(asic3.readGRAM(0xe8), asic3.readGRAM(0xec));
-
-						for (int k = 0; k <= 0x4; k += 2) asic1.writeGRAM(asic0.readGRAM(0x80 + k), k);
-						for (int k = 0; k <= 0xa; k += 2) asic2.writeGRAM(asic1.readGRAM(0x80 + k), k);
-						for (int k = 0; k <= 0xe; k += 2) asic3.writeGRAM(asic2.readGRAM(0x80 + k), k);
-						asic3.writeGRAM(asic2.readGRAM(0xa0), 0x20);
-						asic3.writeGRAM(asic2.readGRAM(0xa2), 0x22);
-
-						asic0.sync_cores();
-						asic1.sync_cores();
-						asic2.sync_cores();
-						asic3.sync_cores();
-					} else if (mode == 1) {
-						// Parent process: ASICs [0, split).
-						// Must mirror mode 0's ordering: the handoff READ happens
-						// BEFORE sync_cores. GRAM is a rotating buffer indexed by
-						// (offset + iramPos), and sync_cores decrements iramPos,
-						// so a post-sync read returns the previous sample's
-						// neighbouring slot — silently producing data shifted by
-						// one GRAM address.
-						const int split = g_je_split_asic;
-						runAsics(0, split);
-						for (int b = 0; b < split - 1; b++) handoff(b);
-						// Read the last parent ASIC's outputs PRE-sync (same point as serial mode 0)
-						if (g_je_gram_produce) {
-							int32_t gram[JE_HANDOFF_MAX];
-							readHandoff(split - 1, gram);
-							g_je_gram_produce(gram);
-						}
-						syncAsics(0, split);
-						// Dummy postSample so Device::process() gets its
-						// expected audio output and doesn't spin forever
-						if (g_je_parent_dummy_audio)
-							postSample(0, 0);
-					} else {
-						// Child process driven through the H8S (unused by the fork
-						// paths, which call processSampleChild directly).
-						const int split = g_je_split_asic;
-						if (g_je_gram_consume) {
-							int32_t gram[JE_HANDOFF_MAX];
-							if (!g_je_gram_consume(gram)) break;
-							writeHandoff(split, gram);
-						}
-						runAsics(split, 4);
-						for (int b = split; b < 3; b++) handoff(b);
-						emitAudio(asic3.readGRAM(0xe8), asic3.readGRAM(0xec));
-						syncAsics(split, 4);
-					}
-				}
-			}
-		protected:
-			ESP<17> asic0;
-			ESP<0> asic1, asic2;
-			ESP<19> asic3; // should really be 18, but it works only with 19
-			// The four ASICs are three distinct template types, so dispatch by index.
-			template <class F> void forAsic(int i, F&& f) {
-				switch (i) { case 0: f(asic0); break; case 1: f(asic1); break; case 2: f(asic2); break; default: f(asic3); break; }
-			}
-			template <class F> void forAsic(int i, F&& f) const {
-				switch (i) { case 0: f(asic0); break; case 1: f(asic1); break; case 2: f(asic2); break; default: f(asic3); break; }
-			}
-			enum {stepsPerFS = 384};
-			std::function<void(int32_t, int32_t)> postSample;
-			uint64_t lastCycles = 0, cyclesResidual = 0;
-			uint32_t cycles_this_sample {0};
+			uint8_t src, dst, first, last;
 		};
 
-		class Port : public H8SDevice
+		inline constexpr std::array<GramRoute, 4> g_keyboardRoutes{{
+			{0, 1, 0x00, 0x04},
+			{1, 2, 0x00, 0x0a},
+			{2, 3, 0x00, 0x0e},
+			{2, 3, 0x20, 0x22}
+		}};
+
+		inline constexpr std::array<GramRoute, 5> g_rackRoutes{{
+			{0, 1, 0x10, 0x16},
+			{1, 2, 0x00, 0x16},
+			{2, 3, 0x00, 0x16},
+			{3, 4, 0x00, 0x12},
+			{4, 0, 0x10, 0x12}
+		}};
+
+		// The ESP ASICs, 0x4000 bytes of host window each, all clocked by the same word clock. Every frame each chip
+		// runs, the last one produces the sample, then the GRAM routes hand data down the chain.
+		template<const auto& Routes, int... EramBits>
+		class MultiAsic final : public emu::Device
 		{
 		public:
-			Port(std::function<void(Port*)>&& _onLedsChanged = [](Port*){}) : onLedsChanged(std::move(_onLedsChanged)) {releaseAll();}
-			void releaseAll()
+			static constexpr size_t Count = sizeof...(EramBits);
+			static constexpr uint32_t WindowSize = 0x4000;
+			static constexpr uint32_t StepsPerFrame = 384;
+
+			MultiAsic()
 			{
-				for (auto& i : data) i = static_cast<int8_t>(0xff);
-			}
-			void flashMode()
-			{
-				press(kSwitch_LFO1Waveform);
-				press(kSwitch_Osc1Waveform);
-				press(kSwitch_Osc2Waveform);
-				press(kSwitch_Sync);
-			}
-			void versionNumber()
-			{
-				press(kSwitch_1);
-				press(kSwitch_3);
-				press(kSwitch_LFO1Waveform);
-			}
-			void enterTestMode()
-			{
-				press(kSwitch_Sync);
-				press(kSwitch_TVF24);
-				press(kSwitch_TVFType);
-			}
-			void press(int which, bool down = true)
-			{
-				int bit = 1 << (which & 7); which >>= 3;
-				if (down) data[which] &= ~bit;
-				else data[which] |= bit;
-			}
-			virtual uint8_t read(uint32_t address) {
-				if (address == 0xffffd4) return portBDDR;
-				char id = (address == 0xffffd3) ? 'A' : 'B';
-				int which = portAstate & 31;
-				return (id=='A') ? portAstate : data[which];
-			}
-			virtual void write(uint32_t address, uint8_t value) {
-				if (address==0xffffd4) {portBDDR = value; return;}
-				char id = (address == 0xffffd3) ? 'A' : 'B';
-				if (id=='A')
+				forEach([](auto& _asic)
 				{
-					if (value & 32) latchA = true;
-					if (!(value & 32) && latchA)
-					{
-						latch = value & 31; latchA = false;
-						bool diff = leds[latch] != portBDR;
-						leds[latch] = portBDR;
-						if (diff) onLedsChanged(this);
-					}
-					portAstate = value;
-				}
-				if (id == 'B') portBDR = value;
+					_asic.setDintFrameCycles(StepsPerFrame);
+					_asic.setExternalClockPresent(true);
+				});
 			}
 
-			static int getLedId(const uint32_t _index) {return lits[_index];}
-
-			bool getLed(const uint32_t _i) const { const int w = getLedId(_i); return (leds[w >> 3] & (1 << (w & 7))); }
-
-			/* Snapshot support: port latches + DDR config. */
-			bool saveState(FILE *f) const {
-				fwrite(data, sizeof(data), 1, f); fwrite(leds, sizeof(leds), 1, f);
-				fwrite(&latch, sizeof(latch), 1, f);
-				uint8_t la = latchA ? 1 : 0; fwrite(&la, 1, 1, f);
-				fwrite(&portAstate, 1, 1, f); fwrite(&portBDDR, 1, 1, f); fwrite(&portBDR, 1, 1, f);
-				return !ferror(f);
+			template<typename F> void forEach(F&& _func)
+			{
+				std::apply([&](auto&... _asics) { (_func(_asics), ...); }, m_asics);
 			}
-			bool loadState(FILE *f) {
-				if (fread(data, sizeof(data), 1, f) != 1) return false;
-				fread(leds, sizeof(leds), 1, f);
-				fread(&latch, sizeof(latch), 1, f);
-				uint8_t la = 0; fread(&la, 1, 1, f); latchA = la != 0;
-				fread(&portAstate, 1, 1, f); fread(&portBDDR, 1, 1, f); fread(&portBDR, 1, 1, f);
-				return !ferror(f) && !feof(f);
+			template<typename F> void forEach(F&& _func) const
+			{
+				std::apply([&](const auto&... _asics) { (_func(_asics), ...); }, m_asics);
 			}
-		protected:
-			static int lits[];
-			static const char* const litnames[66];
-			int8 data[32] {}, leds[32] {}; int latch {0};bool latchA {false};
-			int8 portAstate {0}, portBDDR {0}, portBDR;
-			std::function<void(Port*)> onLedsChanged;
 
-			void dumpLEDs() const { for (int i = 0; i < 66; i++) if (getLed(i)) printf("%s, ", litnames[i]); printf("\n"); }
-		};
+			template<typename F> void visit(const size_t _index, F&& _func)
+			{
+				size_t i = 0;
+				forEach([&](auto& _asic) { if (i++ == _index) _func(_asic); });
+			}
 
-		class KeyScanner : public H8SDevice
-		{
-		public:
-			uint8_t read(uint32_t _address) override { return 0; }
-			void write(uint32_t _address, uint8_t _value) override {}
-		};
+			void setEspEngine(const esp::Engine _engine) { forEach([_engine](auto& _asic) { _asic.setEngine(_engine); }); }
 
-		class Faders : public H8SDevice
-		{
-		public:
-			Faders() {for (int i = 0; i < 64; i++) values[i] = 512; values[kFader_BattSense] = 512;}
-			virtual uint8_t read(uint32_t address) {
-				if (address == 0xffffcb) return p6dr;
-				if (address == 0xffffe8) return adcsr;
-				if (address >= 0xffffe0 && address < 0xffffe8)
+			auto& first() { return std::get<0>(m_asics); }
+			const auto& first() const { return std::get<0>(m_asics); }
+			const auto& last() const { return std::get<Count - 1>(m_asics); }
+
+			// one bit per chip: its DINT pin
+			uint8_t readDintLines() const
+			{
+				uint8_t result = 0;
+				size_t i = 0;
+				forEach([&](const auto& _asic) { result |= static_cast<uint8_t>((_asic.readDint() & 1) << i++); });
+				return result;
+			}
+
+			uint8_t read8(const uint32_t _address) override
+			{
+				uint8_t result = 0;
+				visit(index(_address), [&](auto& _asic) { result = _asic.hostRead(_address & (WindowSize - 1)); });
+				return result;
+			}
+
+			void write8(const uint32_t _address, const uint8_t _value) override
+			{
+				visit(index(_address), [&](auto& _asic) { _asic.hostWrite(_address & (WindowSize - 1), _value); });
+			}
+
+			// _onFrame(left, right) per produced frame; returns whether any frame ran
+			template<typename F> bool runForCycles(const uint64_t _cycles, F&& _onFrame)
+			{
+				return runForCycles(_cycles, std::forward<F>(_onFrame),
+					[](auto& asic, auto clocks) { asic.runProgram(clocks); });
+			}
+
+			template<typename F, typename RunProgram>
+			bool runForCycles(const uint64_t _cycles, F&& _onFrame, RunProgram&& _runProgram)
+			{
+				const uint64_t diff = _cycles + m_cyclesResidual - m_lastCycles;
+				m_lastCycles = _cycles;
+
+				const uint64_t frames = diff / StepsPerFrame;
+				m_cyclesResidual = diff % StepsPerFrame;
+
+				for (uint64_t f = 0; f < frames; ++f)
 				{
-					int off = (address - 0xffffe0) & 7;
-					int which = scanning | ((off << 2) & 0x18);	// [1: AN8-4/3-0][2: 0/3][3: ADC2,1,0] = [3: AN line][3: ADC2,1,0 value]
-					if ((which & 0x38) == 0) which = 0;			// any multiple of 8 is always pitch bend
-					if ((which & 0x38) == 8) which &= 0x3b;		//mod/expdl/battsens, ignores ADC2
-					if ((which & 0x3C) == 40) which = 40;		// osc1ctrl2 mapped across several pins
-					if ((which & 0x3e) == 44) which = 44;		// osc1ctrl1 mapped across several pins
-					if ((which & 0x3e) == 46) which = 46;		// finetune mapped across several pins
+					forEach([&](auto& asic) { _runProgram(asic, StepsPerFrame); });
 
-					int val = values[which] & 1023;
-					return (off & 1) ? ((val << 6) & 0xc0) : ((val >> 2) & 0xff);
+					_onFrame(last().readGRAM(0xe8), last().readGRAM(0xec));
+
+					copyGramRoutes(std::make_index_sequence<Routes.size()>{});
+
+					forEach([](auto& _asic) { _asic.sync(); });
 				}
-				return 0;
-			}
-			virtual void write(uint32_t address, uint8_t value)
-			{
-				if (address == 0xffffcb)	{scanning = ((value & 7)) | (scanning & 32); p6dr = value;}
-				if (address == 0xffffe8)	{scanning = (scanning & 7) | ((value << 3) & 32);adcsr = value;}
-			}
-			void setFader(int which, int value)	// 0<=which<64, value 0->1023!!
-			{
-				// which:
-				// 0 = pitch bend, 8 = mod, 9 = EXPDL, 10 = 0, 11 = BATSENS
-				// n >=16 = VR(n - 15).
-				// e.g. cutoff = VR12, so n = 12 + 15 = 27. See datasheet.
-				values[which] = value;
+				return frames != 0;
 			}
 
-			/* Snapshot support: ADC scan state + fader values. */
-			bool saveState(FILE *f) const {
-				fwrite(&scanning, 1, 1, f); fwrite(&p6dr, 1, 1, f); fwrite(&adcsr, 1, 1, f);
-				fwrite(values, sizeof(values), 1, f);
-				return !ferror(f);
+		private:
+			template<size_t I> void copyGramRoute()
+			{
+				constexpr auto route = Routes[I];
+				const auto& src = std::get<route.src>(m_asics);
+				auto& dst = std::get<route.dst>(m_asics);
+				for (int k = route.first; k <= route.last; k += 2)
+					dst.writeGRAM(src.readGRAM(static_cast<uint8_t>(0x80 + k)), static_cast<uint8_t>(k));
 			}
-			bool loadState(FILE *f) {
-				if (fread(&scanning, 1, 1, f) != 1) return false;
-				fread(&p6dr, 1, 1, f); fread(&adcsr, 1, 1, f);
-				return fread(values, sizeof(values), 1, f) == 1;
+
+			template<size_t... I> void copyGramRoutes(std::index_sequence<I...>)
+			{
+				(copyGramRoute<I>(), ...);
 			}
-		protected:
-			int8 scanning {0}, p6dr {0}, adcsr {0};
-			int values[64] {};
+
+			static size_t index(const uint32_t _address)
+			{
+				return std::min<size_t>((_address >> 14) & 7, Count - 1);
+			}
+
+			std::tuple<esp::Dispatcher<EramBits>...> m_asics;
+			uint64_t m_lastCycles = 0;
+			uint64_t m_cyclesResidual = 0;
+		};
+
+		// ASIC3 needs 2^19 ERAM words although the board has 2^18: the ESP's high-offset address adjust (0x40000 /
+		// 0xc0000) only survives a 2^19 mask, at 2^18 those taps wrap to zero.
+		using KeyboardAsics = MultiAsic<g_keyboardRoutes, 17, 0, 0, 19>;
+		using RackAsics = MultiAsic<g_rackRoutes, 19, 19, 19, 19, 19>;
+
+		// Port A / port B: the switch matrix and LED latches, plus the TPC outputs the ITU drives onto the same pins
+		class Port final : public emu::Device
+		{
+		public:
+			explicit Port(uint32_t _rowCount);
+
+			void reset();
+			void releaseAll();
+			void press(uint32_t _which, bool _down = true);
+			void setTpcOutput(uint16_t _value, uint16_t _mask);
+
+			uint8_t read8(uint32_t _address) override;
+			void write8(uint32_t _address, uint8_t _value) override;
+
+		private:
+			const uint32_t m_rowCount;
+			std::array<int8_t, 32> m_switches{};
+			std::array<int8_t, 32> m_leds{};
+			int8_t m_portA = 0;
+			int8_t m_portBDdr = 0;
+			int8_t m_portB = 0;
+			bool m_latchArmed = false;
+		};
+
+		// The multiplexed potentiometers behind the H8/3002 A/D converter: port 6 selects the mux input, the converter
+		// (ADCSR / ADCR / ADDRA-D) reads them
+		class Faders final : public emu::Device
+		{
+		public:
+			using ChannelMap = std::array<uint8_t, 64>;
+
+			Faders(h8300h::Machine& _machine, const ChannelMap& _channels);
+
+			void reset();
+			uint8_t read8(uint32_t _address) override;
+			void write8(uint32_t _address, uint8_t _value) override;
+			void setFader(int _which, int _value);	// value 0..1023
+
+			static ChannelMap keyboardChannels();
+
+		private:
+			const ChannelMap m_channels;
+			int8_t m_port6 = 0;
+			std::array<int, 64> m_values{};
+			h8300h::Adc m_adc;
+		};
+
+		class KeyScanner final : public emu::Device
+		{
+		public:
+			uint8_t read8(uint32_t) override { return 0; }
+			void write8(uint32_t, uint8_t) override {}
+		};
+
+		// One bus line shared by several small devices, bytes nobody claims go to the fallback
+		class LineMux final : public emu::Device
+		{
+		public:
+			explicit LineMux(emu::Device* _fallback) : m_fallback(_fallback) {}
+			void assign(const uint32_t _address, const uint32_t _length, emu::Device* _device)
+			{
+				m_entries.push_back({_address, _length, _device});
+			}
+			uint8_t read8(const uint32_t _address) override { return owner(_address)->read8(_address); }
+			void write8(const uint32_t _address, const uint8_t _value) override { owner(_address)->write8(_address, _value); }
+		private:
+			struct Entry { uint32_t address, length; emu::Device* device; };
+			emu::Device* owner(const uint32_t _address) const
+			{
+				for (const auto& e : m_entries)
+					if (_address >= e.address && _address < e.address + e.length) return e.device;
+				return m_fallback;
+			}
+			std::vector<Entry> m_entries;
+			emu::Device* m_fallback;
+		};
+
+		// Everything the board does not decode. Reports each address once.
+		class CatchAllDevice final : public emu::Device
+		{
+		public:
+			uint8_t read8(uint32_t _address) override;
+			void write8(uint32_t _address, uint8_t _value) override;
+		private:
+			void report(const char* _access, uint32_t _address);
+			std::unordered_set<uint32_t> m_reported;
+		};
+
+		// Status byte next to the rack's ASIC windows: one DINT bit per chip
+		template<typename TAsics>
+		class DintStatus final : public emu::Device
+		{
+		public:
+			explicit DintStatus(const TAsics& _asics) : m_asics(_asics) {}
+			uint8_t read8(uint32_t) override { return m_asics.readDintLines(); }
+			void write8(uint32_t, uint8_t) override {}
+		private:
+			const TAsics& m_asics;
 		};
 	}
 }

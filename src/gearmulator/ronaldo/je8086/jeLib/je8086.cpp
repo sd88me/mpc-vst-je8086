@@ -1,67 +1,187 @@
 #include "je8086.h"
 
-#include "jePipeline.h"
+#include <cstring>
+#ifdef __linux__
+#include <time.h>
+#endif
 
-#include "baseLib/filesystem.h"
+#include "rom.h"
+#include "state.h"
 
 #include "synthLib/deviceException.h"
 
 namespace jeLib
 {
-	Je8086::Je8086(const std::vector<uint8_t>& _romData, const std::string& _ramDataFilename)
-	: ports([this](devices::Port* _port) { onLedsChanged(_port); })
-	, midi(0, [this](uint8_t _byte) { onReceiveMidiByte(_byte); })
-	, m_midiOutParser(synthLib::MidiEventSource::Device)
-	, m_midiInRateLimiter([this](const uint8_t _byte) { midi.provideMIDI(&_byte, 1); })
+	uint64_t RenderProfile::threadCpuNanoseconds()
 	{
-		if (_romData.empty())
-			throw synthLib::DeviceException(synthLib::DeviceError::FirmwareMissing, "ROM data is empty");
+#ifdef __linux__
+		timespec now{};
+		if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now) == 0)
+			return uint64_t(now.tv_sec) * 1'000'000'000 + uint64_t(now.tv_nsec);
+#endif
+		return 0;
+	}
 
-		std::vector<unsigned char> ram;
-		baseLib::filesystem::readFile(ram, _ramDataFilename);
+	namespace
+	{
+		// MIDI input is held back for the first ~0.8 s, the firmware drops what arrives while it boots
+		constexpr uint64_t MidiInputHoldStates = 12'776'184;
 
-		m_factoryreset = ram.size() != 256 * 1024;
+		// factory reset button script: first action after ~7 s, when the boot screen is gone, then one action every ~0.16 s
+		constexpr uint64_t FactoryResetScriptStart = 112'776'184;
+		constexpr uint64_t FactoryResetScriptInterval = 2'600'000;
 
-		emu.loadmem(_romData.data(),(int)_romData.size(), 0);
+		// the A/D converter (PCM3001) shifts into ASIC0, where it lands like a GRAM route
+		constexpr uint8_t g_rackAdcLeft = 0x60;
+		constexpr uint8_t g_rackAdcRight = 0x64;
 
-		if (!m_factoryreset) 
-			emu.loadmem(ram.data(), static_cast<int>(ram.size()), 0x200000);
+		constexpr uint32_t KeyboardSwitchRows = 32;
 
-		emu.memmap(&catchall, (int)_romData.size(), 0x200000 - (int)_romData.size());	// access to gap between flash and sram
-		emu.memmap(&catchall, 0x240000, 0xFFFD10 - 0x240000);	// access to gap between end of SRAM and start of on-chip ram
-		emu.memmap(&catchall, 0xFFFF10, 0xFFFF1C - 0xFFFF10);	// access to gap between end of on-chip ram and hw registers
-		emu.memmap(&catchall, 0x410000, 0x600000 - 0x410000);	// access to gap between asic and lcd/keys
-		emu.memmap(&asics, 0x400000, 0x10000);
-		emu.memmap(&keyscanner, 0x600000, 4);
-		emu.memmap(&lcd, 0x600004, 2);
-		emu.memmap(&hwregs, 0xffff1c, 0xe4);
-		emu.memmap(&faders, 0xffffe0, 9);	// ADC controls
-		emu.memmap(&faders, 0xffffcb, 1);	// port 6
-		emu.memmap(&timers, 0xffff60, 64);	// timers
-		emu.memmap(&ports, 0xffffd3, 2);
-		emu.memmap(&ports, 0xffffd6, 1);
-		emu.memmap(&midi, 0xffffb0, 6);
-		emu.boot();
+		// The rack firmware keeps its system parameters in SRAM at 0x217010, in the order of the system dump. Remote KBD
+		// CH is the last of them: 0-15 = channel 1-16, 16 = ALL
+		constexpr uint32_t RackRemoteKeyboardChannel = 0x217028;
+		constexpr uint8_t RemoteKeyboardChannelAll = 16;
+	}
 
-		if (m_factoryreset)
+	Je8086::Je8086(const std::vector<uint8_t>& _romData, const std::vector<uint8_t>& _ramData)
+	: m_isRack(_romData.size() == Rom::RomSizeRack)
+	, m_ports(m_isRack ? je8080::SwitchRows : KeyboardSwitchRows)
+	, m_faders(m_machine, m_isRack ? je8080::faderChannels() : devices::Faders::keyboardChannels())
+	, m_panelLine(&m_catchAll)
+	, m_rackLcdLine(&m_catchAll)
+	, m_rackStatusLine(&m_catchAll)
+	, m_midiOutParser(synthLib::MidiEventSource::Device)
+	, m_midiInRateLimiter([this](const uint8_t _byte) { m_machine.periph().receive(0, _byte); })
+	, m_remoteKeyboardRateLimiter([this](const uint8_t _byte) { m_machine.periph().receive(1, _byte); })
+	{
+		m_frontPanel.evButton.addListener([this](const uint32_t _button, const bool _pressed)
 		{
-			runfactoryreset(_ramDataFilename); // Run a factory reset if needs be.
-			return;
-		}
+			setButton(static_cast<devices::SwitchType>(_button), _pressed);
+		});
 
-		asics.setPostSample([this](const int32_t _left, const int32_t _right) { onReceiveSample(_left, _right); });
+		// the editor asks for the panel when it opens
+		m_frontPanel.evRequestState.addListener([this](uint8_t)
+		{
+			sendLcdText();
+			sendLcdCgRam();
+		});
+
+		auto& bus = m_machine.bus();
+		m_machine.map_rom(0, static_cast<uint32_t>(_romData.size()));
+		bus.load(0, _romData.data(), _romData.size());
+		m_machine.map_ram(0x200000, RamSize);
+		if (_ramData.size() == RamSize)
+			bus.load(0x200000, _ramData.data(), _ramData.size());
+
+		// the gap between flash and SRAM, above the SRAM, between the on-chip RAM and the register field
+		bus.set_unmapped_device(&m_catchAll);
+
+		if (m_isRack)
+		{
+			m_rackAsics = std::make_unique<devices::RackAsics>();
+			m_rackDintStatus = std::make_unique<devices::DintStatus<devices::RackAsics>>(*m_rackAsics);
+			m_machine.map_device(0x400000, devices::RackAsics::Count * devices::RackAsics::WindowSize, m_rackAsics.get());
+			m_rackStatusLine.assign(0x2c0001, 1, m_rackDintStatus.get());
+			m_machine.map_device(0x2c0000, h8300h::Bus::kLineSize, &m_rackStatusLine);
+			m_rackLcdLine.assign(0x41c004, 2, &m_lcd);
+			m_machine.map_device(0x41c000, h8300h::Bus::kLineSize, &m_rackLcdLine);
+		}
+		else
+		{
+			m_keyboardAsics = std::make_unique<devices::KeyboardAsics>();
+			m_machine.map_device(0x400000, devices::KeyboardAsics::Count * devices::KeyboardAsics::WindowSize, m_keyboardAsics.get());
+			m_panelLine.assign(0x600000, 4, &m_keyScanner);
+			m_panelLine.assign(0x600004, 2, &m_lcd);
+			m_machine.map_device(0x600000, h8300h::Bus::kLineSize, &m_panelLine);
+		}
+		m_machine.map_register(0xffffe0, 10, &m_faders);	// A/D
+		m_machine.map_register(0xffffcb, 1, &m_faders);		// port 6: fader mux select
+		m_machine.map_register(0xffffd3, 2, &m_ports);
+		m_machine.map_register(0xffffd6, 1, &m_ports);
+
+		auto& periph = m_machine.periph();
+		periph.set_tx_hook(0, [this](const uint8_t _byte) { onReceiveMidiByte(_byte); });
+		if (!m_isRack)
+			periph.set_tpc_output_hook([this](const uint16_t _value, const uint16_t _mask) { m_ports.setTpcOutput(_value, _mask); });
+
+		m_ports.reset();
+		m_faders.reset();
+		m_machine.reset();
+
+		if (m_isRack)
+		{
+			// ASIC0 DINT bit 1 is wired to P94
+			auto setIrq1 = [this](const bool _high)
+			{
+				auto& irqBus = m_machine.bus();
+				const uint8_t value = irqBus.read8(0xffffd2);
+				irqBus.write8(0xffffd2, static_cast<uint8_t>((value & ~16) | (_high ? 16 : 0)));
+			};
+			auto& asic0 = m_rackAsics->first();
+			setIrq1((asic0.readDint() & 2) != 0);
+			asic0.setDintCallback([setIrq1](uint32_t, const uint8_t _before, const uint8_t _after)
+			{
+				if ((_before ^ _after) & 2)
+					setIrq1((_after & 2) != 0);
+			});
+		}
 
 		m_midiInRateLimiter.setSamplerate(88200.0f);
 		m_midiInRateLimiter.setDefaultRateLimit();
-		m_midiInRateLimiter.setSysexPause(0.021f);	// according to manual 20ms pause between sysex patch messages
+		m_midiInRateLimiter.setSysexPause(0.021f);	// the manual asks for 20 ms between SysEx patch messages
 		m_midiInRateLimiter.setSysexPauseLengthThreshold(100);
+		m_midiInRateLimiter.setSysexFilter([](const synthLib::SysexBuffer& _sysex)
+		{
+			// neither model implements MTS or Universal Master Fine Tuning
+			return !synthLib::isUniversalTuningSysex(_sysex);
+		});
 
-		lcd.setChangeCallback([this] { onLcdDdRamChanged(); });
-		lcd.setCgRamChangeCallback([this] { onLcdCgRamChanged(); });
+		m_remoteKeyboardRateLimiter.setSamplerate(88200.0f);
+		m_remoteKeyboardRateLimiter.setDefaultRateLimit();
+
+		// The firmware rewrites the LCD with the same content on every edit. Each update replaces what the editor
+		// shows on it, a parameter readout too, so only content that changed goes out
+		m_lcd.setChangeCallback([this]
+		{
+			if (m_lcd.getContentGeneration() == m_lcdGeneration)
+				return;
+			m_lcdGeneration = m_lcd.getContentGeneration();
+			sendLcdText();
+		});
+		m_lcd.setCgRamChangeCallback([this] { sendLcdCgRam(); });
+	}
+
+	void Je8086::sendLcdText()
+	{
+		std::array<char, 40> cells{};
+		m_lcd.copyVisibleDdRam(cells.data());
+		synthLib::fp::sendLcdText(m_midiOutEvents, 20, 2, reinterpret_cast<const uint8_t*>(cells.data()));
+	}
+
+	void Je8086::sendLcdCgRam()
+	{
+		synthLib::fp::sendLcdCgRam(m_midiOutEvents, m_lcd.getCgRam());
+	}
+
+	std::vector<uint8_t> Je8086::createFactoryRam(const std::vector<uint8_t>& _romData)
+	{
+		Je8086 board(_romData, {});
+		return board.runFactoryReset();
 	}
 
 	void Je8086::addMidiEvent(const synthLib::SMidiEvent& _event)
 	{
+		if (_event.type == synthLib::MidiEventType::TransportDiscontinuity)
+		{
+			m_midiInRateLimiter.transportDiscontinuity(_event.transportGeneration);
+			m_remoteKeyboardRateLimiter.transportDiscontinuity(_event.transportGeneration);
+			return;
+		}
+
+		// panel buttons are pressed here, on the emulation thread (BoardThread), in order with the MIDI around them
+		if (m_frontPanel.receive(_event.sysex))
+			return;
+
 		m_midiInEvents.push_back(_event);
 	}
 
@@ -80,211 +200,259 @@ namespace jeLib
 		}
 	}
 
+	void Je8086::setEspEngine(const esp::Engine _engine)
+	{
+		if (m_rackAsics)
+			m_rackAsics->setEspEngine(_engine);
+		else
+			m_keyboardAsics->setEspEngine(_engine);
+	}
+
+	template<bool Measure>
+	void Je8086::runDsps()
+	{
+		const uint64_t dspCycles = m_machine.now() * 1323 / 625;
+		const auto onFrame = [this](const int32_t _left, const int32_t _right) { onReceiveSample(_left, _right); };
+		const auto runAsics = [&](auto& board, const auto& onSample)
+		{
+			if constexpr (Measure)
+			{
+				size_t index = 0;
+				return board.runForCycles(dspCycles, [&](int32_t left, int32_t right)
+				{
+					index = 0;
+					onSample(left, right);
+				}, [&](auto& asic, uint32_t clocks)
+				{
+					const auto start = RenderProfile::threadCpuNanoseconds();
+					asic.runProgram(clocks);
+					const auto end = RenderProfile::threadCpuNanoseconds();
+					if (start && end >= start)
+						m_renderProfile->asicNanoseconds[index] += end - start;
+					++index;
+				});
+			}
+			else
+				return board.runForCycles(dspCycles, onSample);
+		};
+
+		if (!m_rackAsics)
+		{
+			runAsics(*m_keyboardAsics, onFrame);
+			return;
+		}
+
+		const auto onRackFrame = [this](const int32_t _left, const int32_t _right)
+		{
+			onReceiveSample(_left, _right);
+
+			// the next frame's converter input
+			const auto in = m_inputRead != m_inputWrite ? m_input[m_inputRead++ % m_input.size()] : SampleFrame{};
+			auto& asic0 = m_rackAsics->first();
+			asic0.writeGRAM(in.first, g_rackAdcLeft);
+			asic0.writeGRAM(in.second, g_rackAdcRight);
+		};
+
+		// ASIC0 reports on an A/D channel what its DAC output currently is
+		if (runAsics(*m_rackAsics, onRackFrame))
+			m_faders.setFader(je8080::FaderAsic0EspDac, (m_rackAsics->first().readGRAM(0xe8) >> 6) & 1023);
+	}
+
+	void Je8086::setInput(const SampleFrame& _frame)
+	{
+		if (m_isRack)
+			m_input[m_inputWrite++ % m_input.size()] = _frame;
+	}
+
 	void Je8086::step()
 	{
-		uint64_t now = emu.getCycles();
-
-		if (now > 12776184)// && !((++ctr) & 0x3fff))
+		if (m_machine.now() > MidiInputHoldStates)
 		{
+			// Dense controller streams are thinned on the way in, see
+			// ControllerIntervalSamples - the limiter itself drops nothing, so without
+			// this a host sending faster than the wire backs up without bound and
+			// delays every note behind it.
 			for (auto& m : m_midiInEvents)
-				m_midiInRateLimiter.write(std::move(m));
+				m_controllerThinner.write(m, m_controllerThinnerClock);
 			m_midiInEvents.clear();
 		}
 
-		/* First step on this thread: this is where the pipeline has to be built,
-		 * because the stage state it installs is thread_local. */
-		if (m_pipelineRequested && !m_pipeline)
+		// One sample period: 16 MHz / 44.1 kHz = 362 32/49 states.
+		constexpr uint64_t sampleRate = 44100;
+		m_stepRemainder += McuClock;
+		const uint64_t states = m_stepRemainder / sampleRate;
+		m_stepRemainder %= sampleRate;
+		if (m_renderProfile && --m_stepsUntilSample == 0)
 		{
-			m_pipelineRequested = false;
-			m_pipeline.reset(new JePipeline(*this, m_pipelineBounds, m_pipelineCores));
-			if (!m_pipeline->valid())
-				m_pipeline.reset();	// bad split; stay serial
+			m_stepsUntilSample = RenderProfile::StepSampleInterval;
+			const auto start = RenderProfile::threadCpuNanoseconds();
+			m_machine.run(states);
+			const auto between = RenderProfile::threadCpuNanoseconds();
+			runDsps<true>();
+			const auto end = RenderProfile::threadCpuNanoseconds();
+			if (start && between >= start && end >= between)
+			{
+				++m_renderProfile->sampledSteps;
+				m_renderProfile->h8Nanoseconds += between - start;
+				m_renderProfile->espNanoseconds += end - between;
+			}
+			return;
+		}
+		m_machine.run(states);
+		runDsps();
+	}
+
+	Je8086::SampleFrame Je8086::renderSample()
+	{
+		if (m_sampleReadPos == m_sampleBuffer.size())
+		{
+			m_sampleBuffer.clear();
+			m_sampleReadPos = 0;
+
+			while (m_sampleBuffer.empty())
+				step();
 		}
 
-		emu.step();
-		timers.tick();
-		midi.tick();
-
-		asics.runForCycles(emu.getCycles() * 1323 / 625); // Convert from uC cycles to DSP steps. (this is (clockrate / 2) / (uc clock = 16000000), simplified)
-
-		if (m_pipeline)
-		{
-			/* Audio is produced on the last stage's thread but must be appended
-			 * here: the sample buffer and the MIDI rate limiter behind it belong
-			 * to this thread. */
-			m_pipeline->refreshParentReadbacks();
-			m_pipeline->deliver([this](const int32_t _l, const int32_t _r) { onReceiveSample(_l, _r); }, m_pipelineWindow);
-		}
+		return m_sampleBuffer[m_sampleReadPos++];
 	}
 
-	void Je8086::setButton(const devices::SwitchType _type, const bool _pressed)
+	void Je8086::onReceiveMidiByte(const uint8_t _byte)
 	{
-		ports.press(_type, _pressed);
-	}
-
-	void Je8086::onLedsChanged(devices::Port*/* _port*/)
-	{
-		/*
-		for(uint32_t i=0; i<66; ++i) 
-			_port->getLed(i);
-		*/
-	}
-
-	void Je8086::onReceiveMidiByte(uint8_t _byte)
-	{
+		if (_byte == 0xfe)	// active sensing stays out of the host event stream
+			return;
 		m_midiOutParser.write(_byte);
 	}
 
-	Je8086::~Je8086() = default;
-
-	void Je8086::requestParallelPipeline(const std::vector<int>& _bounds, const std::vector<int>& _cores, const int64_t _window)
+	void Je8086::onReceiveSample(const int32_t _left, const int32_t _right)
 	{
-		m_pipelineBounds = _bounds;
-		m_pipelineCores = _cores;
-		m_pipelineWindow = _window < 1 ? 1 : _window;
-		m_pipelineRequested = !_bounds.empty();
-	}
+		// Hand over any controller value held back whose interval has passed, so it
+		// reaches the limiter in time to be drained below.
+		++m_controllerThinnerClock;
+		m_controllerThinner.flush(m_controllerThinnerClock);
 
-	bool Je8086::hasParallelPipeline() const
-	{
-		return m_pipeline != nullptr;
-	}
-
-	void Je8086::onReceiveSample(int32_t _left, int32_t _right)
-	{
 		m_midiInRateLimiter.processSample();
+		if (m_isRack)
+			m_remoteKeyboardRateLimiter.processSample();
 		m_sampleBuffer.emplace_back(_left, _right);
 	}
 
-	void Je8086::onLcdDdRamChanged()
+	void Je8086::purgeSuperseded(const synthLib::SysexBuffer& _sysex)
 	{
-		SysexRemoteControl::sendSysexLcdDdRam(m_midiOutEvents, lcd);
+		// A whole performance or patch replaces what still waits for the temp performance, and the requests to read it
+		// back. Otherwise browsing through presets queues every one of them at MIDI speed and the synth follows seconds
+		// later (BUG-10208)
+		constexpr size_t frameSize = 12;	// header, command, address, checksum, EOX
+
+		if (_sysex.size() <= frameSize || _sysex[5] != static_cast<uint8_t>(SysexByte::CommandIdDataSet1) ||
+			State::getAddressArea(_sysex) != AddressArea::PerformanceTemp)
+			return;
+
+		const auto offset = State::getAddress(_sysex) & 0xffff;
+		const auto size = _sysex.size() - frameSize;
+
+		uint32_t block;	// the temp performance block it replaces, 0 = all of it
+
+		if (offset == static_cast<uint32_t>(PerformanceData::PerformanceCommon) && size >= static_cast<size_t>(PerformanceCommon::DataLengthKeyboard))
+			block = 0;
+		else if ((offset == static_cast<uint32_t>(PerformanceData::PatchUpper) || offset == static_cast<uint32_t>(PerformanceData::PatchLower)) &&
+			size >= static_cast<size_t>(Patch::DataLengthKeyboard))
+			block = offset;
+		else
+			return;
+
+		m_midiInRateLimiter.purgePendingSysex([block](const synthLib::SMidiEvent& _queued)
+		{
+			if (State::getAddressArea(_queued.sysex) != AddressArea::PerformanceTemp)
+				return false;
+
+			// a rack patch continues in a second dump at 01 72
+			return block == 0 || (State::getAddress(_queued.sysex) & 0xfe00) == block;
+		});
 	}
 
-	void Je8086::onLcdCgRamChanged()
+	void Je8086::writeMidiIn(const synthLib::SMidiEvent& _ev)
 	{
-		SysexRemoteControl::sendSysexLcdCgRam(m_midiOutEvents, lcd);
+		if (!_ev.sysex.empty())
+			purgeSuperseded(_ev.sysex);
+
+		if (!m_isRack || !_ev.sysex.empty())
+		{
+			m_midiInRateLimiter.write(synthLib::SMidiEvent(_ev));
+			return;
+		}
+
+		// clock, start and stop to both, the firmware's MIDI Sync setting picks the input it follows
+		if (_ev.a >= 0xf0)
+		{
+			m_midiInRateLimiter.write(synthLib::SMidiEvent(_ev));
+			m_remoteKeyboardRateLimiter.write(synthLib::SMidiEvent(_ev));
+			return;
+		}
+
+		const auto remoteChannel = m_machine.bus().read8(RackRemoteKeyboardChannel);
+		const bool remote = remoteChannel >= RemoteKeyboardChannelAll || remoteChannel == (_ev.a & 0x0f);
+
+		(remote ? m_remoteKeyboardRateLimiter : m_midiInRateLimiter).write(synthLib::SMidiEvent(_ev));
 	}
 
-	bool Je8086::saveSnapshot(const char *path) {
-		FILE *f = fopen(path, "wb");
-		if (!f) return false;
-
-		const char magic[] = "JE86SNAP";
-		uint32_t version = 2;
-		fwrite(magic, 8, 1, f);
-		fwrite(&version, 4, 1, f);
-
-		/* H8S CPU state (16MB memory + registers) */
-		fwrite(emu.memory, sizeof(emu.memory), 1, f);
-		fwrite(emu.regs, sizeof(emu.regs), 1, f);
-		int32_t pc_offset = emu.pcoff(emu.pc);
-		fwrite(&pc_offset, sizeof(pc_offset), 1, f);
-		fwrite(&emu.ccr, sizeof(emu.ccr), 1, f);
-		fwrite(&emu.exr, sizeof(emu.exr), 1, f);
-		fwrite(&emu.cycles, sizeof(emu.cycles), 1, f);
-		fwrite(&emu.pending_irqs, sizeof(emu.pending_irqs), 1, f);
-
-		/* MultiAsic (4 ESP ASICs + cycle tracking) */
-		if (!asics.saveState(f)) { fclose(f); return false; }
-
-		/* v2: memory-mapped peripheral state. These registers live in the
-		 * device objects, NOT in emu.memory — without them a restored
-		 * firmware finds its timers halted and the MIDI SCI disabled and
-		 * never reconfigures them (it believes it already did at boot). */
-		if (!timers.saveState(f)) { fclose(f); return false; }
-		if (!midi.saveState(f))   { fclose(f); return false; }
-		if (!hwregs.saveState(f)) { fclose(f); return false; }
-		if (!faders.saveState(f)) { fclose(f); return false; }
-		if (!ports.saveState(f))  { fclose(f); return false; }
-
-		fclose(f);
-		return true;
-	}
-
-	bool Je8086::loadSnapshot(const char *path) {
-		FILE *f = fopen(path, "rb");
-		if (!f) return false;
-
-		char magic[8];
-		uint32_t version;
-		if (fread(magic, 8, 1, f) != 1 || fread(&version, 4, 1, f) != 1) { fclose(f); return false; }
-		if (memcmp(magic, "JE86SNAP", 8) != 0 || version != 2) { fclose(f); return false; }
-
-		/* H8S CPU state */
-		if (fread(emu.memory, sizeof(emu.memory), 1, f) != 1) { fclose(f); return false; }
-		fread(emu.regs, sizeof(emu.regs), 1, f);
-		int32_t pc_offset;
-		fread(&pc_offset, sizeof(pc_offset), 1, f);
-		emu.pc = emu.makepc(pc_offset);
-		fread(&emu.ccr, sizeof(emu.ccr), 1, f);
-		fread(&emu.exr, sizeof(emu.exr), 1, f);
-		fread(&emu.cycles, sizeof(emu.cycles), 1, f);
-		fread(&emu.pending_irqs, sizeof(emu.pending_irqs), 1, f);
-
-		/* MultiAsic */
-		if (!asics.loadState(f)) { fclose(f); return false; }
-
-		/* v2: memory-mapped peripheral state */
-		if (!timers.loadState(f)) { fclose(f); return false; }
-		if (!midi.loadState(f))   { fclose(f); return false; }
-		if (!hwregs.loadState(f)) { fclose(f); return false; }
-		if (!faders.loadState(f)) { fclose(f); return false; }
-		if (!ports.loadState(f))  { fclose(f); return false; }
-
-		/* Re-bind callbacks and MIDI setup (not serialized) */
-		asics.setPostSample([this](const int32_t _left, const int32_t _right) { onReceiveSample(_left, _right); });
-		m_midiInRateLimiter.setSamplerate(88200.0f);
-		m_midiInRateLimiter.setDefaultRateLimit();
-		m_midiInRateLimiter.setSysexPause(0.021f);
-		m_midiInRateLimiter.setSysexPauseLengthThreshold(100);
-		lcd.setChangeCallback([this] { onLcdDdRamChanged(); });
-		lcd.setCgRamChangeCallback([this] { onLcdCgRamChanged(); });
-
-		/* Sync device cycle counters to restored CPU cycles
-		 * (prevents timers/serial from firing millions of missed interrupts) */
-		timers.syncCycles();
-		midi.syncCycles();
-
-		fclose(f);
-		return true;
-	}
-
-	void Je8086::runfactoryreset(const std::string& _ramDataFilename)
+	std::vector<uint8_t> Je8086::runFactoryReset()
 	{
-		using namespace devices;
-
-		int ctr = 0, ctr2 = 0;
+		uint64_t nextAction = FactoryResetScriptStart;
+		int action = 0;
 
 		while (true)
 		{
-			emu.step();
-			timers.tick();
+			m_machine.run(4096);
 
-			if (emu.getCycles() > 112776184 && !((++ctr) & 0x3ffff))
+			// a faulted CPU never advances, the script would wait forever
+			if (m_machine.cpu().faulted())
+				throw synthLib::DeviceException(synthLib::DeviceError::FirmwareMissing, "The firmware faulted during the factory reset boot.");
+
+			if (m_machine.now() < nextAction)
+				continue;
+
+			nextAction += FactoryResetScriptInterval;
+
+			// keyboard: EXIT+7, VALUE UP to the confirmation, WRITE
+			if (m_isRack)
 			{
-				switch (ctr2++)
+				switch (action++)
 				{
-					case 1: ports.releaseAll();	break;
-					case 4: ports.press(kSwitch_Exit);	break;
-					case 5: ports.press(kSwitch_7);	break;
-					case 6: ports.press(kSwitch_7,0); ports.press(kSwitch_Exit,0);	break;
-					case 40: ports.press(kSwitch_ValueUp, 0); ports.press(kSwitch_Write); break;
-					case 41: ports.press(kSwitch_Write,0); break;
-					default:
-						if (ctr2 > 7 && ctr2 < 40) ports.press(devices::kSwitch_ValueUp, ctr2 & 1);
-						if (ctr2 > 60)
-						{
-							uint8 ram[0x40000];
-
-							emu.readMemory(ram, 0x200000, 0x40000);
-
-							baseLib::filesystem::writeFile(_ramDataFilename, ram, std::size(ram));
-							printf("Saved repaired RAM to disk. Rebooting.\n");
-							emu.boot();
-							return;
-						}
+				case 1: m_ports.releaseAll(); break;
+				case 4: m_ports.press(50); break;
+				case 5: m_ports.press(50, false); break;
+				case 20: m_ports.press(61); break;
+				case 21: m_ports.press(61, false); break;
+				case 22: m_ports.press(51); break;
+				case 23: m_ports.press(51, false); break;
+				default:
+					if (action > 6 && action < 19)
+						m_ports.press(38, (action & 1) != 0);
+					break;
 				}
+			}
+			else
+			{
+				switch (action++)
+				{
+				case 1: m_ports.releaseAll(); break;
+				case 4: m_ports.press(devices::kSwitch_Exit); break;
+				case 5: m_ports.press(devices::kSwitch_7); break;
+				case 6: m_ports.press(devices::kSwitch_7, false); m_ports.press(devices::kSwitch_Exit, false); break;
+				case 40: m_ports.press(devices::kSwitch_ValueUp, false); m_ports.press(devices::kSwitch_Write); break;
+				case 41: m_ports.press(devices::kSwitch_Write, false); break;
+				default:
+					if (action > 7 && action < 40)
+						m_ports.press(devices::kSwitch_ValueUp, action & 1);
+					break;
+				}
+			}
+
+			if (action > 60)
+			{
+				std::vector<uint8_t> ram(RamSize);
+				std::memcpy(ram.data(), m_machine.bus().ptr(0x200000), ram.size());
+				return ram;
 			}
 		}
 	}

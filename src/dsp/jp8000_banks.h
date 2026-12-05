@@ -28,6 +28,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <utility>
 #include <dirent.h>
 #include <sys/stat.h>
 
@@ -343,8 +344,8 @@ static inline void scan_file(const std::string &path, const std::string &display
     } else {
         return;
     }
-    if (!patches.empty()) banks.push_back(Bank{display, false, patches});
-    if (!perfs.empty()) banks.push_back(Bank{display, true, perfs});
+    if (!patches.empty()) banks.push_back(Bank{display, false, std::move(patches)});
+    if (!perfs.empty()) banks.push_back(Bank{display, true, std::move(perfs)});
 }
 
 /* A bank label the user can tell apart.
@@ -368,48 +369,64 @@ static inline std::string display_name(const std::string &file, size_t max_len) 
     return "~" + s.substr(s.size() - (max_len - 1));
 }
 
-/* Every supported file directly inside `dir`, sorted by name. */
-/* Recursive, because a real preset collection is nested: Charles's is 97 files
- * in subdirectories (Jexus/ alone is 20 banks), and a flat scan found none of
- * them. Subdirectory names are carried into the bank label so two files called
- * "Bank A" in different folders stay distinguishable.
- *
- * `skipped` counts files that matched an extension but produced no bank. That
- * number is the whole point of returning it: 41 of those 97 files parse to
- * nothing, and a browser that silently lists nothing is indistinguishable from
- * one that is broken. The caller reports it.
- *
- * Depth is bounded so a symlink loop cannot hang the boot scan. */
-static inline void scan_dir(const std::string &dir, std::vector<Bank> &banks, size_t name_max = 23,
-                            int *skipped = nullptr, const std::string &prefix = std::string(),
+struct BankFile {
+    std::string name;
+    std::string folder;
+    uintmax_t device, inode, size;
+    intmax_t modified, changed;
+    long modifiedNs = 0, changedNs = 0;
+
+    bool operator==(const BankFile&) const = default;
+};
+
+/* Preserve the browser's file order. Recheck metadata at each instance load
+ * so a file added, removed or replaced while other instances run is visible
+ * to the new instance. Bound recursion in case a symlink loops. */
+static inline void list_files(const std::string &dir, std::vector<BankFile> &out,
+                            const std::string &prefix = std::string(),
                             int depth = 0)
 {
     if (depth > 4) return;
     DIR *dp = opendir(dir.c_str());
     if (!dp) return;
-    std::vector<std::string> files, subdirs;
+    std::vector<BankFile> files;
+    std::vector<std::string> subdirs;
     while (struct dirent *de = readdir(dp)) {
         if (de->d_name[0] == '.') continue;
         std::string name = de->d_name;
         std::string full = dir + "/" + name;
-        struct stat st;
-        if (stat(full.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) { subdirs.push_back(name); continue; }
+        struct stat st{};
+        if (stat(full.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) { subdirs.push_back(name); continue; }
+        if (!S_ISREG(st.st_mode)) continue;
         std::string ext = lower_ext(de->d_name);
         if (ext != "syx" && ext != "j8k" && ext != "mid" && ext != "midi" && ext != "pat" && ext != "pfm") continue;
-        files.push_back(name);
+        BankFile file{std::move(name), prefix, uintmax_t(st.st_dev), uintmax_t(st.st_ino),
+                      uintmax_t(st.st_size), intmax_t(st.st_mtime), intmax_t(st.st_ctime)};
+#ifdef __linux__
+        file.modifiedNs = st.st_mtim.tv_nsec;
+        file.changedNs = st.st_ctim.tv_nsec;
+#endif
+        files.push_back(std::move(file));
     }
     closedir(dp);
-    std::sort(files.begin(), files.end());
+    std::sort(files.begin(), files.end(), [](const BankFile& a, const BankFile& b) { return a.name < b.name; });
     std::sort(subdirs.begin(), subdirs.end());
-    for (const auto &f : files) {
-        const size_t before = banks.size();
-        scan_file(dir + "/" + f, display_name(f, name_max), banks);
-        if (banks.size() == before) { if (skipped) (*skipped)++; continue; }
-        for (size_t i = before; i < banks.size(); i++) banks[i].folder = prefix;
-    }
+    for (auto &file : files) out.push_back(std::move(file));
     for (const auto &d : subdirs)
-        scan_dir(dir + "/" + d, banks, name_max, skipped,
-                 prefix.empty() ? d : prefix + "/" + d, depth + 1);
+        list_files(dir + "/" + d, out, prefix.empty() ? d : prefix + "/" + d, depth + 1);
+}
+
+static inline void scan_files(const std::string &dir, const std::vector<BankFile> &files,
+                              std::vector<Bank> &banks, size_t name_max, int *skipped)
+{
+    for (const auto &file : files) {
+        const std::string folder = file.folder.empty() ? dir : dir + "/" + file.folder;
+        const size_t before = banks.size();
+        scan_file(folder + "/" + file.name, display_name(file.name, name_max), banks);
+        if (banks.size() == before) { if (skipped) (*skipped)++; continue; }
+        for (size_t i = before; i < banks.size(); i++) banks[i].folder = file.folder;
+    }
 }
 
 } // namespace jpbank
